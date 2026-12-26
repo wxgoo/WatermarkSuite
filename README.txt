@@ -54,6 +54,8 @@ WatermarkSuite · Rust 水印清理集成工作台 v1.2.5
   WatermarkSuite.exe --install <本机插件路径>
   WatermarkSuite.exe --download <URL> [--sha256 <HEX>]
   WatermarkSuite.exe --cli <文件...> --op auto|pdf|word|image|video|metadata|invisible|layer-b|convert
+  WatermarkSuite.exe --check-update          # 查询最新版本与下载地址
+  WatermarkSuite.exe --do-update             # 静默下载并更新（--force-update 可强制）
 
 六、自动更新
   帮助(H) → 检查更新…：自动查询 Gitee / GitHub 主仓库最新 Release（国内优先 Gitee，

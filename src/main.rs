@@ -81,6 +81,48 @@ fn run_cli(args: &[String], settings: &Settings) {
         log(format!("  插件目录：{}", settings::plugins_dir().display()));
         return;
     }
+    if has("--check-update") {
+        match update::check_latest() {
+            Ok(info) => {
+                log(format!("最新版本：v{}（来源：{}）", info.version, info.source));
+                log(format!("  名称：{}", info.name));
+                if !info.published_at.is_empty() { log(format!("  发布：{}", info.published_at)); }
+                log(format!("  页面：{}", info.page_url));
+                log(format!("  资产：{}", info.asset_url));
+                log(format!("  当前：v{}，需更新：{}", settings::APP_VERSION,
+                    update::is_newer(&info.version, settings::APP_VERSION)));
+                if !info.notes.trim().is_empty() {
+                    log(format!("  说明：{}", info.notes.replace('\n', " | ")));
+                }
+            }
+            Err(e) => log(format!("检查更新失败：{}", e)),
+        }
+        return;
+    }
+    if has("--do-update") {
+        match update::check_latest() {
+            Ok(info) => {
+                if !has("--force-update") && !update::is_newer(&info.version, settings::APP_VERSION) {
+                    log(format!("当前 v{} 已是最新", settings::APP_VERSION));
+                    return;
+                }
+                log(format!("正在下载并更新至 v{}（{}）…", info.version, info.source));
+                let last = std::cell::Cell::new(0u32);
+                match update::download_and_apply(&info, &|p| {
+                    let pct = (p * 100.0) as u32;
+                    if pct / 20 > last.get() / 20 {
+                        log(format!("  下载进度：{}%", pct));
+                        last.set(pct);
+                    }
+                }) {
+                    Ok(()) => { log("更新包已就绪，正在替换并重启…".into()); return; }
+                    Err(e) => log(format!("更新失败：{}", e)),
+                }
+            }
+            Err(e) => log(format!("检查更新失败：{}", e)),
+        }
+        return;
+    }
     if has("--formats") {
         for (src, dests) in convert_engine::conversion_matrix() {
             log(format!(".{} -> {}", src, dests.iter().map(|d| format!(".{}", d)).collect::<Vec<_>>().join(", ")));
