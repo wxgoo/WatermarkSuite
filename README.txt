@@ -1,4 +1,4 @@
-WatermarkSuite · Rust 水印清理集成工作台 v1.2.4
+WatermarkSuite · Rust 水印清理集成工作台 v1.2.5
 ================================================
 
 直接双击 WatermarkSuite.exe 运行（已内嵌"文档去水印"主题 icon）。
@@ -55,6 +55,12 @@ WatermarkSuite · Rust 水印清理集成工作台 v1.2.4
   WatermarkSuite.exe --download <URL> [--sha256 <HEX>]
   WatermarkSuite.exe --cli <文件...> --op auto|pdf|word|image|video|metadata|invisible|layer-b|convert
 
-六、说明
+六、自动更新
+  帮助(H) → 检查更新…：自动查询 Gitee / GitHub 主仓库最新 Release（国内优先 Gitee，
+  失败自动回退 GitHub），显示版本号、来源与更新说明；点击「下载并自动更新」后
+  下载 zip、校验 PE 头、把新 exe 暂存为 WatermarkSuite.exe.new，再启动更新进程
+  等待旧进程退出并覆盖正式 exe 自动重启，全程无 bat / ps 脚本。
+
+七、说明
   仅适用于自有或已获授权文件；统计型文本水印无法完全无损移除。
   README.txt / LICENSES.txt 与 exe 同目录；程序会在同目录自动生成 config/、plugins/、models/、output/。

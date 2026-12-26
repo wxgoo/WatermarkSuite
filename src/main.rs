@@ -11,6 +11,7 @@ mod pipeline;
 mod plugins;
 mod settings;
 mod ui;
+mod update;
 mod video_engine;
 mod word_engine;
 
@@ -27,6 +28,14 @@ unsafe extern "system" {
 
 fn main() -> Result<(), eframe::Error> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--apply-update") {
+        #[cfg(windows)]
+        if let (Some(pid), Some(exe)) = (args.get(pos + 1).and_then(|s| s.parse::<u32>().ok()), args.get(pos + 2)) {
+            let _ = update::apply_update_and_restart(pid, std::path::Path::new(exe));
+        }
+        std::process::exit(0);
+    }
+    update::cleanup_leftovers();
     #[cfg(windows)]
     unsafe {
         // GUI 启动不创建黑色控制台；命令行启动时附着到已有终端以保证 UTF-8 输出

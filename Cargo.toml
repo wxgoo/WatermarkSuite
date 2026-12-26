@@ -1,6 +1,6 @@
 [package]
 name = "watermark_suite_rust"
-version = "1.2.4"
+version = "1.2.5"
 edition = "2021"
 description = "WatermarkSuite Rust native host with plugin manager"
 build = "build.rs"

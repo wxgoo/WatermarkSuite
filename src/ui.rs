@@ -205,8 +205,15 @@ enum MenuAction {
     AddFolder,
     ClearFiles,
     OpenOutput,
+    CheckUpdate,
     Help,
     About,
+}
+
+enum UpdateMsg {
+    Checked(Result<crate::update::ReleaseInfo, String>),
+    Progress(f32),
+    Done(Result<(), String>),
 }
 
 pub struct App {
@@ -239,6 +246,13 @@ pub struct App {
     region_text: String,
     show_regions: bool,
     dest_fmt: String,
+    // 自动更新状态
+    update_open: bool,
+    update_busy: bool,
+    update_progress: f32,
+    update_status: String,
+    update_info: Option<crate::update::ReleaseInfo>,
+    update_rx: Option<mpsc::Receiver<UpdateMsg>>,
 }
 
 impl App {
@@ -289,6 +303,12 @@ impl App {
             region_text: String::new(),
             show_regions: false,
             dest_fmt: "md".into(),
+            update_open: false,
+            update_busy: false,
+            update_progress: 0.0,
+            update_status: String::new(),
+            update_info: None,
+            update_rx: None,
         };
         let _ = log;
         app
@@ -438,6 +458,19 @@ impl App {
                 let _ = std::fs::create_dir_all(&p);
                 let _ = no_console(std::process::Command::new("explorer")).arg(p).spawn();
             }
+            MenuAction::CheckUpdate => {
+                self.update_open = true;
+                self.update_busy = true;
+                self.update_progress = 0.0;
+                self.update_info = None;
+                self.update_status = "正在连接 Gitee / GitHub 检查最新版本…".into();
+                let (tx, rx) = mpsc::channel();
+                self.update_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let r = crate::update::check_latest();
+                    let _ = tx.send(UpdateMsg::Checked(r));
+                });
+            }
             MenuAction::Help | MenuAction::About => {
                 self.settings_tab = SettingsTab::About;
                 self.settings_open = true;
@@ -574,6 +607,7 @@ impl App {
                     });
                 });
                 ui.menu_button("帮助(H)", |ui| {
+                    if ui.button("检查更新…").clicked() { action = Some(MenuAction::CheckUpdate); ui.close_menu(); }
                     if ui.button("使用说明与插件规范").clicked() { action = Some(MenuAction::Help); ui.close_menu(); }
                     if ui.button("关于 WatermarkSuite").clicked() { action = Some(MenuAction::About); ui.close_menu(); }
                 });
@@ -862,6 +896,112 @@ impl App {
                     }
                 });
         });
+    }
+
+    fn drain_update(&mut self) {
+        let msgs: Vec<UpdateMsg> = if let Some(rx) = &self.update_rx {
+            rx.try_iter().collect()
+        } else { vec![] };
+        for msg in msgs {
+            match msg {
+                UpdateMsg::Checked(Ok(info)) => {
+                    self.update_busy = false;
+                    let newer = crate::update::is_newer(&info.version, settings::APP_VERSION);
+                    self.update_status = if newer {
+                        format!("发现新版本 v{}，可一键下载并自动更新", info.version)
+                    } else {
+                        format!("当前已是最新版本（v{}）", settings::APP_VERSION)
+                    };
+                    self.log(format!("检查更新：{} v{}｜当前 v{}｜{}",
+                        info.source, info.version, settings::APP_VERSION, self.update_status));
+                    self.update_info = Some(info);
+                }
+                UpdateMsg::Checked(Err(e)) => {
+                    self.update_busy = false;
+                    self.update_status = format!("检查失败：{}", e);
+                    self.log(format!("检查更新失败：{}", e));
+                }
+                UpdateMsg::Progress(p) => self.update_progress = p,
+                UpdateMsg::Done(Ok(())) => {
+                    self.update_status = "更新完成，正在启动新版本…".into();
+                }
+                UpdateMsg::Done(Err(e)) => {
+                    self.update_busy = false;
+                    self.update_status = format!("更新失败：{}", e);
+                    self.log(format!("自动更新失败：{}", e));
+                }
+            }
+        }
+    }
+
+    fn render_update_window(&mut self, ctx: &egui::Context) {
+        if !self.update_open { return; }
+        let mut open = self.update_open;
+        let mut close_clicked = false;
+        let mut start_download: Option<crate::update::ReleaseInfo> = None;
+        egui::Window::new("检查更新 · WatermarkSuite")
+            .open(&mut open)
+            .default_size((560.0, 400.0))
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(format!("当前版本：v{}", settings::APP_VERSION));
+                ui.separator();
+                if let Some(info) = &self.update_info {
+                    let newer = crate::update::is_newer(&info.version, settings::APP_VERSION);
+                    ui.label(format!("最新版本：v{}   来源：{}", info.version, info.source));
+                    if !info.published_at.is_empty() {
+                        ui.label(egui::RichText::new(format!("发布时间：{}", info.published_at)).small().weak());
+                    }
+                    let color = if newer { egui::Color32::from_rgb(30, 130, 60) } else { egui::Color32::GRAY };
+                    ui.label(egui::RichText::new(if newer {
+                        "发现新版本，点击「下载并自动更新」即可替换并重启（无需 bat/ps）"
+                    } else {
+                        "当前已是最新版本"
+                    }).color(color));
+                    if !info.notes.trim().is_empty() {
+                        ui.separator();
+                        ui.label("更新说明：");
+                        egui::ScrollArea::vertical().max_height(130.0).show(ui, |ui| {
+                            ui.label(egui::RichText::new(info.notes.as_str()).small());
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if newer && !self.update_busy && !info.asset_url.is_empty()
+                            && ui.button(egui::RichText::new("⬇ 下载并自动更新").strong()).clicked() {
+                            start_download = Some(info.clone());
+                        }
+                        if ui.button("打开发布页").clicked() {
+                            let _ = no_console(std::process::Command::new("explorer")).arg(&info.page_url).spawn();
+                        }
+                        if ui.button("关闭").clicked() { close_clicked = true; }
+                    });
+                } else {
+                    ui.label(&self.update_status);
+                }
+                if self.update_busy {
+                    ui.separator();
+                    ui.add(egui::ProgressBar::new(self.update_progress).show_percentage());
+                    ui.label(egui::RichText::new(&self.update_status).small());
+                }
+            });
+        if close_clicked { open = false; }
+        self.update_open = open;
+        if let Some(info) = start_download {
+            self.update_busy = true;
+            self.update_progress = 0.0;
+            self.update_status = "正在下载更新包…".into();
+            let (tx, rx) = mpsc::channel();
+            self.update_rx = Some(rx);
+            std::thread::spawn(move || {
+                let sender = tx.clone();
+                let r = crate::update::download_and_apply(&info, &|p| {
+                    let _ = sender.send(UpdateMsg::Progress(p));
+                });
+                let _ = tx.send(UpdateMsg::Done(r));
+            });
+        }
     }
 
     fn render_settings_window(&mut self, ctx: &egui::Context) {
@@ -1175,6 +1315,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_logs();
+        self.drain_update();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter()
             .filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
@@ -1187,7 +1328,8 @@ impl eframe::App for App {
         self.render_config(ctx);
         self.render_center(ctx);
         self.render_settings_window(ctx);
-        if self.running || self.plugin_busy {
+        self.render_update_window(ctx);
+        if self.running || self.plugin_busy || self.update_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
