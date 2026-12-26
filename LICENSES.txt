@@ -1,0 +1,20 @@
+WatermarkSuite Rust 版 · 致谢与许可
+===================================
+
+本工具为纯 Rust 独立实现，功能设计参考以下开源项目（插件目录中提供其源码包下载入口）：
+  1. guillaumemeyer/watermarks-remover (PDF/文档内容流水印清理思路)
+  2. ZingZing001/WaterMarkRemovalTool (批处理水印清理思路)
+  3. YaoFANGUK/video-subtitle-remover (视频硬字幕检测与时序修复思路)
+  4. D-Ogi/WatermarkRemover-AI (AI 检测 + LaMA 修复思路)
+  5. xuliang2024/video-watermark-remover (归一化区域模板与视频角标思路)
+
+主要 Rust 依赖（详见 Cargo.lock）：
+  eframe / egui (MIT), rfd (MIT), reqwest (MIT/Apache-2.0), serde (MIT/Apache-2.0),
+  toml (MIT/Apache-2.0), flate2 (MIT/Apache-2.0), sha2 (MIT/Apache-2.0),
+  image (MIT), regex (MIT/Apache-2.0), chrono (MIT/Apache-2.0),
+  zip (MIT), lopdf (MIT/Apache-2.0), walkdir (MIT), csv (MIT/Apache-2.0)
+
+外部可执行依赖（调用系统已安装版本）：
+  ffmpeg / ffprobe (LGPL/GPL，按本机构建许可)
+
+插件包版权归各自作者所有，下载安装即表示遵循其原许可条款。
