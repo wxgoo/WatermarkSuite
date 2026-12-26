@@ -33,6 +33,14 @@ pub fn is_newer(remote: &str, current: &str) -> bool {
     parse_version(remote) > parse_version(current)
 }
 
+fn update_log(msg: &str) {
+    let p = std::env::temp_dir().join("WatermarkSuite_update.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+        use std::io::Write;
+        let _ = writeln!(f, "[{}] {}", chrono::Local::now().format("%H:%M:%S"), msg);
+    }
+}
+
 fn client() -> Result<reqwest::blocking::Client, String> {
     reqwest::blocking::Client::builder()
         .user_agent(UA)
@@ -224,16 +232,18 @@ pub fn apply_update_and_restart(old_pid: u32, current_exe: &std::path::Path) -> 
         fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
         fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
+    update_log(&format!("apply-update start pid={} target={}", old_pid, current_exe.display()));
     unsafe {
         let h = OpenProcess(SYNCHRONIZE, 0, old_pid);
         if !h.is_null() {
-            WaitForSingleObject(h, 15000);
+            let r = WaitForSingleObject(h, 15000);
+            update_log(&format!("wait old process result={}", r));
             CloseHandle(h);
         }
     }
     let staged = current_exe.with_extension("exe.new");
     let backup = current_exe.with_extension("exe.old");
-    if !staged.exists() { return Err("未找到待安装的新版本".into()); }
+    if !staged.exists() { update_log("staged missing"); return Err("未找到待安装的新版本".into()); }
     let _ = std::fs::remove_file(&backup);
     // 旧进程已退出，可以安全改名与覆盖；本进程映像在 .new 上，用复制而非改名
     if std::fs::rename(current_exe, &backup).is_err() {
@@ -242,8 +252,12 @@ pub fn apply_update_and_restart(old_pid: u32, current_exe: &std::path::Path) -> 
     }
     std::fs::copy(&staged, current_exe).map_err(|e| format!("安装新版本失败：{}", e))?;
     let _ = std::fs::remove_file(&backup);
+    update_log("installed, restarting");
     let mut cmd = std::process::Command::new(current_exe);
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let _ = cmd.spawn();
+    match cmd.spawn() {
+        Ok(c) => update_log(&format!("restart spawned pid={}", c.id())),
+        Err(e) => update_log(&format!("restart spawn failed: {}", e)),
+    }
     Ok(())
 }
