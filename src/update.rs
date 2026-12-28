@@ -3,7 +3,7 @@ use serde_json::Value;
 
 const GITEE_RELEASES: &str = "https://gitee.com/api/v5/repos/wxgoo/WatermarkSuite/releases";
 const GITHUB_RELEASES: &str = "https://api.github.com/repos/wxgoo/WatermarkSuite/releases/latest";
-const UA: &str = "WatermarkSuite-Updater/1.2.5";
+const UA: &str = "WatermarkSuite-Updater/1.2.6";
 
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
@@ -76,7 +76,16 @@ fn check_gitee() -> Result<ReleaseInfo, String> {
     let text = c.get(GITEE_RELEASES).send().map_err(|e| e.to_string())?
         .error_for_status().map_err(|e| e.to_string())?.text().map_err(|e| e.to_string())?;
     let arr: Vec<Value> = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let rel = arr.first().ok_or_else(|| "Gitee 暂无 Release".to_string())?;
+    // Gitee 列表按创建时间升序返回，需自行选出语义版本号最高的 Release
+    let rel = arr.iter()
+        .filter(|r| r.get("prerelease").and_then(|v| v.as_bool()) != Some(true))
+        .max_by_key(|r| {
+            parse_version(&clean_version(
+                r.get("tag_name").and_then(|v| v.as_str()).unwrap_or(""),
+                r.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            ))
+        })
+        .ok_or_else(|| "Gitee 暂无 Release".to_string())?;
     let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let name = rel.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let assets: Vec<Value> = rel.get("assets").and_then(|v| v.as_array()).cloned().unwrap_or_default();
