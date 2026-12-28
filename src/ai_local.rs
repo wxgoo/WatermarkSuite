@@ -32,6 +32,8 @@ pub struct LocalAiStatus {
 }
 
 const WEIGHT_EXTS: &[&str] = &["onnx", "pt", "pth", "safetensors", "gguf", "bin"];
+/// Ollama Windows 安装包官方直链（自动跳转到最新 Release）
+pub const OLLAMA_SETUP_URL: &str = "https://ollama.com/download/OllamaSetup.exe";
 
 fn human_size(n: u64) -> String {
     if n >= 1024 * 1024 * 1024 {
@@ -164,7 +166,7 @@ pub fn status_lines(s: &LocalAiStatus) -> Vec<String> {
     } else if s.ollama_exe.is_some() {
         lines.push("Ollama 本地服务：未启动（可运行 ollama serve，或点击下方拉取按钮）".into());
     } else {
-        lines.push("Ollama 本地服务：未安装（文本重写将自动导出提示词，可离线粘贴至任意本地模型）".into());
+        lines.push(format!("Ollama 本地服务：未安装（点击下载 Windows 安装包：{}；文本重写将自动导出提示词）", OLLAMA_SETUP_URL));
     }
     lines.push(format!("OCR 实际生效：{}", s.effective_ocr));
     lines.push(format!("检测实际生效：{}", s.effective_detection));
@@ -183,7 +185,7 @@ pub fn pull_ollama_model(model: &str, log: &LogFn) -> Result<(), String> {
     let model = model.trim();
     if model.is_empty() { return Err("请先填写重写模型名，例如 qwen2.5:7b".into()); }
     let ollama = crate::video_engine::which("ollama")
-        .ok_or_else(|| "未在本机找到 ollama.exe：请到 https://ollama.com/download 安装 Ollama（免费开源，模型全部保存在本地）".to_string())?;
+        .ok_or_else(|| format!("未在本机找到 ollama.exe，点击下载安装Ollama(免费开源，模型保存在本地)：{}", OLLAMA_SETUP_URL))?;
     log(format!("开始从 Ollama 官方源拉取本地模型：{}（文件仅保存在本机）", model));
     let out = no_console(std::process::Command::new(&ollama))
         .args(["pull", model])

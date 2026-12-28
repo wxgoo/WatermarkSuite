@@ -9,6 +9,40 @@ use std::sync::{mpsc, Arc, Mutex};
 
 const CONVERT_FORMATS: &[&str] = &["txt", "md", "html", "pdf", "docx", "json", "csv", "tsv", "yaml", "png", "jpg", "webp"];
 
+/// 用系统默认浏览器打开链接（无控制台窗口）
+fn open_url(url: &str) {
+    #[cfg(windows)]
+    let _ = no_console(std::process::Command::new("explorer")).arg(url).spawn();
+    #[cfg(not(windows))]
+    let _ = no_console(std::process::Command::new("xdg-open")).arg(url).spawn();
+}
+
+/// 渲染日志行：把其中的 http(s) 网址变成可直接点击的链接
+fn render_log_line(ui: &mut egui::Ui, line: &str, color: egui::Color32) {
+    let link_color = ui.visuals().hyperlink_color;
+    ui.horizontal_wrapped(|ui| {
+        let mut rest = line;
+        while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+            if !rest[..pos].is_empty() {
+                ui.label(egui::RichText::new(&rest[..pos]).small().color(color));
+            }
+            let after = &rest[pos..];
+            let end = after.find(|c: char| !c.is_ascii_graphic() || c == ')' || c == '>' || c == ']')
+                .unwrap_or(after.len());
+            let url = &after[..end];
+            if ui.link(egui::RichText::new(url).small().color(link_color))
+                .on_hover_text("点击直接打开下载链接")
+                .clicked() {
+                open_url(url);
+            }
+            rest = &after[end..];
+        }
+        if !rest.is_empty() {
+            ui.label(egui::RichText::new(rest).small().color(color));
+        }
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     Global,
@@ -911,7 +945,7 @@ impl App {
                             let color = if l.contains('✓') || l.contains("OK") { egui::Color32::from_rgb(30, 130, 60) }
                                 else if l.contains('✗') || l.contains("失败") { egui::Color32::from_rgb(190, 50, 50) }
                                 else { egui::Color32::GRAY };
-                            ui.label(egui::RichText::new(l.as_str()).small().color(color));
+                            render_log_line(ui, l, color);
                         }
                     }
                 });
@@ -1078,6 +1112,7 @@ impl App {
         let ai_pull_busy = self.ai_pull_busy;
         let ai_msg = self.ai_msg.clone();
         let rewrite_model = self.settings.get_str("rewrite_model");
+        let ollama_missing = self.ai_status.as_ref().map(|s| s.ollama_exe.is_none()).unwrap_or(false);
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading(group.0);
             if group.0 == "AI 引擎与模型" {
@@ -1097,7 +1132,16 @@ impl App {
                         }
                     });
                     for line in &ai_lines {
-                        ui.label(egui::RichText::new(line).small().weak());
+                        render_log_line(ui, line, egui::Color32::GRAY);
+                    }
+                    if ollama_missing {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("下载 Ollama 安装包")
+                                .on_hover_text(crate::ai_local::OLLAMA_SETUP_URL).clicked() {
+                                open_url(crate::ai_local::OLLAMA_SETUP_URL);
+                            }
+                            ui.label(egui::RichText::new("安装后再点「重新检测」与「下载模型」，全部在本机运行").small().weak());
+                        });
                     }
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("拉取 Ollama 本地模型：").small());
@@ -1431,7 +1475,7 @@ impl App {
             }
             if let Some(ai) = &self.ai_status {
                 for line in crate::ai_local::status_lines(ai) {
-                    ui.label(egui::RichText::new(line).small().weak());
+                    render_log_line(ui, &line, egui::Color32::GRAY);
                 }
             }
             ui.separator();
