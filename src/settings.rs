@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "WatermarkSuite";
-pub const APP_VERSION: &str = "1.2.6";
+pub const APP_VERSION: &str = "1.2.7";
 pub const APP_TITLE: &str = "WatermarkSuite · Rust 水印清理集成工作台";
 
 pub fn exe_dir() -> PathBuf {
@@ -107,59 +107,64 @@ pub struct Settings {
     // 插件
     pub plugin_enabled: bool,
     pub preferred_plugin: String,
+    /// 最佳效果默认预设版本：用于把旧版 settings.toml 平滑升级到质量优先默认值
+    #[serde(default)]
+    pub best_quality_v2: bool,
 }
 
+/// 质量优先的「最佳效果」默认设置。
+/// 原则：在不破坏原件、不上传隐私的前提下，把检测精度、画质、清理覆盖度调到最佳。
 impl Default for Settings {
     fn default() -> Self {
         Self {
             output_mode: "suffix".into(),
             output_dir: output_dir().to_string_lossy().into_owned(),
             output_suffix: "_已去水印".into(),
-            recursive: false,
+            recursive: true,
             backup_before_overwrite: true,
             skip_processed: true,
             verify_output: true,
             keep_folder_structure: true,
             confirm_authorization: true,
-            workers: 2,
-            timeout: 600,
+            workers: 4,
+            timeout: 900,
             log_level: "INFO".into(),
 
-            auto_clean_metadata: false,
-            auto_clean_invisible: false,
+            auto_clean_metadata: true,
+            auto_clean_invisible: true,
             auto_detect: true,
-            auto_save_report: false,
+            auto_save_report: true,
             preview_before_clean: false,
-            keywords: "水印,watermark,样稿,draft,保密,confidential,内部资料,sample,请勿外传,机密,副本,试用版,仅供参考".into(),
+            keywords: "水印,watermark,样稿,draft,保密,confidential,内部资料,sample,请勿外传,机密,副本,试用版,仅供参考,仅供内部使用,禁止外传,PROOF,预览版,禁止复制".into(),
 
             pdf_default_method: "auto".into(),
-            pdf_dpi: 200,
-            pdf_gray_threshold: 160,
-            pdf_color_tolerance: 40,
+            pdf_dpi: 300,
+            pdf_gray_threshold: 170,
+            pdf_color_tolerance: 50,
             pdf_page_range: "all".into(),
             pdf_keep_text_layer: true,
-            pdf_deep_clean_chain: false,
+            pdf_deep_clean_chain: true,
 
             word_deep: true,
             word_remove_header: false,
             word_remove_footer: false,
             word_remove_background: true,
-            word_ai_media: false,
+            word_ai_media: true,
 
             image_method: "auto".into(),
             image_mask_mode: "box".into(),
-            image_double_pass: false,
-            image_max_dim: 2048,
-            image_threshold: 160,
+            image_double_pass: true,
+            image_max_dim: 0,
+            image_threshold: 165,
             image_prompt: "watermark".into(),
 
             video_device: "auto".into(),
             video_method: "auto".into(),
-            video_detection_skip: 3,
-            video_fade_seconds: 0.5,
+            video_detection_skip: 1,
+            video_fade_seconds: 1.0,
             video_keep_audio: true,
             video_codec: "libx264".into(),
-            video_crf: 20,
+            video_crf: 18,
             video_max_dim: 0,
             video_protect_subtitle: false,
             video_max_frames: 0,
@@ -168,16 +173,17 @@ impl Default for Settings {
             ocr_engine: "auto".into(),
             detection_backend: "auto".into(),
             allow_remote: false,
-            rewrite_backend: "print-prompt".into(),
-            rewrite_model: String::new(),
+            rewrite_backend: "ollama".into(),
+            rewrite_model: "qwen2.5:7b".into(),
             rewrite_endpoint: "http://127.0.0.1:11434".into(),
 
-            convert_on_exists: "skip".into(),
+            convert_on_exists: "rename".into(),
             convert_delete_source: false,
             convert_use_output_dir: false,
 
             plugin_enabled: true,
             preferred_plugin: String::new(),
+            best_quality_v2: true,
         }
     }
 }
@@ -312,17 +318,17 @@ pub const GROUPS: &[(&str, &[FieldSpec])] = &[
         FieldSpec { key: "models_dir", label: "模型目录", kind: FieldKind::Dir,
             desc: "AI 模型权重(.onnx/.pth/.pt)所在目录；安装模型插件时会同步到此处" },
         FieldSpec { key: "ocr_engine", label: "OCR 引擎", kind: FieldKind::Choice(&["auto", "paddleocr", "rapidocr", "tesseract", "none"]),
-            desc: "识别文字水印使用的 OCR 引擎；未安装对应引擎时可先选 none 跳过" },
+            desc: "识别文字水印使用的本地 OCR 引擎；auto 会按本机已装引擎/权重自动选择，全程离线" },
         FieldSpec { key: "detection_backend", label: "水印检测后端", kind: FieldKind::Choice(&["auto", "florence2", "heuristic"]),
-            desc: "检测水印位置的引擎：Florence-2 视觉模型或规则启发式检测" },
+            desc: "检测水印位置的后端：本地 Florence-2 权重就绪时启用视觉模型，否则用启发式检测" },
         FieldSpec { key: "allow_remote", label: "允许云端后端(隐私提示)", kind: FieldKind::Bool,
-            desc: "允许把文件内容发送到云端后端处理；涉及隐私，默认关闭" },
+            desc: "允许把文件内容发送到云端后端处理；涉及隐私，本地化模式下请保持关闭" },
         FieldSpec { key: "rewrite_backend", label: "文本重写后端", kind: FieldKind::Choice(&["print-prompt", "ollama", "none"]),
-            desc: "Layer B 文本重写（改写统计特征）所用后端" },
+            desc: "Layer B 文本重写（改写统计特征）所用后端；默认走本机 Ollama，未就绪时自动导出提示词" },
         FieldSpec { key: "rewrite_model", label: "重写模型名", kind: FieldKind::Text,
-            desc: "Ollama 等本地重写服务使用的模型名称，例如 qwen2.5:7b" },
+            desc: "Ollama 本地模型名，默认 qwen2.5:7b；可用下方「拉取本地模型」按钮离线下载" },
         FieldSpec { key: "rewrite_endpoint", label: "本地模型服务地址", kind: FieldKind::Text,
-            desc: "本地重写服务的接口地址，例如 http://127.0.0.1:11434" },
+            desc: "本机 Ollama 服务地址，默认 http://127.0.0.1:11434，数据不出本机" },
     ]),
     ("格式转换", &[
         FieldSpec { key: "convert_on_exists", label: "目标已存在时", kind: FieldKind::Choice(&["skip", "rename", "overwrite"]),
@@ -381,16 +387,16 @@ pub fn choice_hint(key: &str, value: &str) -> &'static str {
         ("video_codec", "libx265") => "H.265 软件编码，体积更小但更慢",
         ("video_codec", "h264_nvenc") => "NVIDIA GPU 硬件编码 H.264（需支持 NVENC）",
         ("video_codec", "hevc_nvenc") => "NVIDIA GPU 硬件编码 H.265（需支持 NVENC）",
-        ("ocr_engine", "auto") => "自动选择本机可用的 OCR 引擎",
-        ("ocr_engine", "paddleocr") => "使用 PaddleOCR（中文识别效果好）",
-        ("ocr_engine", "rapidocr") => "使用 RapidOCR（轻量 OCR，需安装）",
-        ("ocr_engine", "tesseract") => "使用 Tesseract（需本机安装）",
+        ("ocr_engine", "auto") => "自动选择本机可用的本地 OCR 引擎（推荐，全程离线）",
+        ("ocr_engine", "paddleocr") => "使用 PaddleOCR（中文识别效果好，需本地引擎/权重）",
+        ("ocr_engine", "rapidocr") => "使用 RapidOCR（轻量本地 OCR，需安装）",
+        ("ocr_engine", "tesseract") => "使用本机 Tesseract（需本机安装）",
         ("ocr_engine", "none") => "不使用 OCR，跳过文字检测",
-        ("detection_backend", "auto") => "自动选择可用的检测后端",
-        ("detection_backend", "florence2") => "Florence-2 视觉模型检测（需模型/插件）",
+        ("detection_backend", "auto") => "本地模型就绪时自动用视觉检测，否则启发式（推荐）",
+        ("detection_backend", "florence2") => "Florence-2 本地视觉模型检测（需 models/ 放权重）",
         ("detection_backend", "heuristic") => "基于规则与像素特征的启发式检测（无需模型）",
         ("rewrite_backend", "print-prompt") => "只输出用于人工改写的提示文本，不自动改",
-        ("rewrite_backend", "ollama") => "调用本机 Ollama 模型自动改写",
+        ("rewrite_backend", "ollama") => "调用本机 Ollama 模型自动改写（本地化，未就绪时回退提示词）",
         ("rewrite_backend", "none") => "不改写，仅做检测/清理其他层",
         ("convert_on_exists", "skip") => "目标已存在就跳过，不覆盖（推荐）",
         ("convert_on_exists", "rename") => "自动改名另存，例如加 _1 后缀",
@@ -403,12 +409,63 @@ impl Settings {
     pub fn load() -> Self {
         let path = settings_path();
         let mut s = Self::default();
+        let mut legacy = false;
         if let Ok(text) = std::fs::read_to_string(&path) {
             if let Ok(map) = toml::from_str::<BTreeMap<String, toml::Value>>(&text) {
+                legacy = !map.contains_key("best_quality_v2");
                 s.apply_map(&map);
             }
         }
+        if legacy {
+            // 旧配置自动升级到最佳效果默认，保留用户自定义的路径、关键词、后缀与授权确认
+            let best = Self::default();
+            s.apply_best_quality_defaults(&best);
+            s.best_quality_v2 = true;
+            let _ = s.save();
+        }
         s
+    }
+
+    /// 只刷新「效果/画质/精度」相关默认值，保留用户的个性化路径与合规选项
+    pub fn apply_best_quality_defaults(&mut self, best: &Settings) {
+        self.recursive = best.recursive;
+        self.workers = best.workers;
+        self.timeout = best.timeout;
+        self.auto_clean_metadata = best.auto_clean_metadata;
+        self.auto_clean_invisible = best.auto_clean_invisible;
+        self.auto_detect = best.auto_detect;
+        self.auto_save_report = best.auto_save_report;
+        self.pdf_default_method = best.pdf_default_method.clone();
+        self.pdf_dpi = best.pdf_dpi;
+        self.pdf_gray_threshold = best.pdf_gray_threshold;
+        self.pdf_color_tolerance = best.pdf_color_tolerance;
+        self.pdf_keep_text_layer = best.pdf_keep_text_layer;
+        self.pdf_deep_clean_chain = best.pdf_deep_clean_chain;
+        self.word_deep = best.word_deep;
+        self.word_remove_background = best.word_remove_background;
+        self.word_ai_media = best.word_ai_media;
+        self.image_method = best.image_method.clone();
+        self.image_double_pass = best.image_double_pass;
+        self.image_max_dim = best.image_max_dim;
+        self.image_threshold = best.image_threshold;
+        self.video_device = best.video_device.clone();
+        self.video_method = best.video_method.clone();
+        self.video_detection_skip = best.video_detection_skip;
+        self.video_fade_seconds = best.video_fade_seconds;
+        self.video_keep_audio = best.video_keep_audio;
+        self.video_codec = best.video_codec.clone();
+        self.video_crf = best.video_crf;
+        self.video_max_dim = best.video_max_dim;
+        self.ocr_engine = best.ocr_engine.clone();
+        self.detection_backend = best.detection_backend.clone();
+        self.allow_remote = best.allow_remote;
+        self.rewrite_backend = best.rewrite_backend.clone();
+        if self.rewrite_model.trim().is_empty() {
+            self.rewrite_model = best.rewrite_model.clone();
+        }
+        self.convert_on_exists = best.convert_on_exists.clone();
+        self.plugin_enabled = best.plugin_enabled;
+        self.best_quality_v2 = true;
     }
 
     pub fn apply_map(&mut self, map: &BTreeMap<String, toml::Value>) {
@@ -473,6 +530,7 @@ impl Settings {
                 ("convert_use_output_dir", Value::Boolean(x)) => self.convert_use_output_dir = *x,
                 ("plugin_enabled", Value::Boolean(x)) => self.plugin_enabled = *x,
                 ("preferred_plugin", Value::String(x)) => self.preferred_plugin = x.clone(),
+                ("best_quality_v2", Value::Boolean(x)) => self.best_quality_v2 = *x,
                 _ => {}
             }
         }

@@ -243,6 +243,11 @@ pub struct App {
     selected_candidate: Option<usize>,
     plugin_msg: String,
     plugin_busy: bool,
+    // 本地 AI 模型状态
+    ai_status: Option<crate::ai_local::LocalAiStatus>,
+    ai_pull_rx: Option<mpsc::Receiver<String>>,
+    ai_pull_busy: bool,
+    ai_msg: String,
     region_text: String,
     show_regions: bool,
     dest_fmt: String,
@@ -300,6 +305,10 @@ impl App {
             selected_candidate: None,
             plugin_msg: "可从内置目录下载插件，或浏览本机已下载文件并复制到插件目录。".into(),
             plugin_busy: false,
+            ai_status: None,
+            ai_pull_rx: None,
+            ai_pull_busy: false,
+            ai_msg: String::new(),
             region_text: String::new(),
             show_regions: false,
             dest_fmt: "md".into(),
@@ -402,6 +411,17 @@ impl App {
                     self.plugin_busy = false;
                 } else {
                     self.plugin_msg = m;
+                }
+            }
+        }
+        if let Some(rx) = &self.ai_pull_rx {
+            while let Ok(m) = rx.try_recv() {
+                if m == "__DONE__" {
+                    self.ai_pull_busy = false;
+                    self.ai_status = None; // 重新探测本地已安装模型
+                } else {
+                    self.ai_msg = m.clone();
+                    self.log(m);
                 }
             }
         }
@@ -1035,10 +1055,11 @@ impl App {
             for (i, (name, _)) in GROUPS.iter().enumerate() {
                 ui.selectable_value(&mut self.settings_group, i, *name);
             }
-            if ui.button("恢复默认").clicked() {
+            if ui.button("最佳效果默认").on_hover_text("一键恢复质量优先的默认配置（保留原件、不上传云端）").clicked() {
                 self.settings = Settings::default();
                 let _ = self.settings.save();
-                self.log("已恢复默认设置".into());
+                self.ai_status = None;
+                self.log("已恢复「最佳效果」默认设置".into());
             }
             if ui.button("保存设置").clicked() {
                 let _ = self.settings.save();
@@ -1047,9 +1068,65 @@ impl App {
         });
         ui.separator();
         let group = GROUPS.get(self.settings_group).unwrap_or(&GROUPS[0]);
-        ui.label(egui::RichText::new("每项下方灰色小字说明该开关/选项的功能；下拉框选项后附能力提示，修改后即时生效并自动保存。").small().weak());
+        ui.label(egui::RichText::new("默认已按最佳效果配置（质量优先、本地离线、不覆盖原件）；每项下方灰色小字说明功能，下拉选项后附能力提示，修改后即时生效并自动保存。").small().weak());
+        if group.0 == "AI 引擎与模型" && self.ai_status.is_none() {
+            self.ai_status = Some(crate::ai_local::probe(&self.settings));
+        }
+        let ai_lines = if group.0 == "AI 引擎与模型" {
+            self.ai_status.as_ref().map(crate::ai_local::status_lines).unwrap_or_default()
+        } else { vec![] };
+        let ai_pull_busy = self.ai_pull_busy;
+        let ai_msg = self.ai_msg.clone();
+        let rewrite_model = self.settings.get_str("rewrite_model");
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading(group.0);
+            if group.0 == "AI 引擎与模型" {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("本地模型与引擎状态（全离线）").strong());
+                        if ui.small_button("重新检测").clicked() {
+                            self.ai_status = Some(crate::ai_local::probe(&self.settings));
+                        }
+                        if ui.small_button("打开模型目录").clicked() {
+                            let dir = crate::settings::models_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = no_console(std::process::Command::new("explorer")).arg(dir).spawn();
+                        }
+                        if ui.small_button("插件管理下载").clicked() {
+                            self.settings_tab = SettingsTab::Plugins;
+                        }
+                    });
+                    for line in &ai_lines {
+                        ui.label(egui::RichText::new(line).small().weak());
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("拉取 Ollama 本地模型：").small());
+                        if ai_pull_busy {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("正在下载到本地，请稍候…").small());
+                        } else if ui.small_button(format!("下载 {}", rewrite_model)).clicked() {
+                            let model = rewrite_model.clone();
+                            let (tx, rx) = mpsc::channel();
+                            self.ai_pull_rx = Some(rx);
+                            self.ai_pull_busy = true;
+                            self.ai_msg = format!("准备拉取本地模型：{}", model);
+                            let logger = make_logger(Some(tx.clone()));
+                            let ctx2 = ui.ctx().clone();
+                            std::thread::spawn(move || {
+                                let res = crate::ai_local::pull_ollama_model(&model, &logger);
+                                if let Err(e) = res { logger(format!("✗ {}", e)); }
+                                let _ = tx.send("__DONE__".into());
+                                ctx2.request_repaint();
+                            });
+                        }
+                    });
+                    if !ai_msg.is_empty() {
+                        ui.label(egui::RichText::new(&ai_msg).small().color(ui.visuals().hyperlink_color));
+                    }
+                    ui.label(egui::RichText::new("模型权重全部保存在本机 models/ 或 Ollama 目录；也可在「插件管理」用自定义直链下载 .onnx/.pt/.pth/.safetensors 权重，云端后端保持关闭。").small().weak());
+                });
+                ui.add_space(4.0);
+            }
             for field in group.1 {
                 let cur = self.settings.get_str(field.key);
                 let mut val = cur.clone();
@@ -1110,6 +1187,10 @@ impl App {
                     if changed {
                         self.settings.set_str(field.key, &val);
                         let _ = self.settings.save();
+                        if matches!(field.key, "models_dir" | "ocr_engine" | "detection_backend"
+                            | "rewrite_endpoint" | "rewrite_model" | "allow_remote") {
+                            self.ai_status = None;
+                        }
                     }
                 });
                 ui.label(egui::RichText::new(format!("　{}", field.desc)).small().weak());
@@ -1141,7 +1222,8 @@ impl App {
         ui.separator();
 
         // 1) 网络下载插件
-        ui.collapsing("① 网络下载插件（内置目录 + 自定义直链）", |ui| {
+        ui.collapsing("① 网络下载插件与本地模型（内置目录 + 自定义直链）", |ui| {
+            ui.label(egui::RichText::new("内置目录含本地 AI 模型权重（.onnx，下载后自动同步到 models/）与参考实现源码；全部可离线使用，重复点击会提示「已下载」。").small().weak());
             egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
                 for (i, item) in CATALOG.iter().enumerate() {
                     let installed = plugins::find_installed(item.id, item.url);
@@ -1153,7 +1235,7 @@ impl App {
                                     ui.label(egui::RichText::new("√ 已下载").small()
                                         .color(egui::Color32::from_rgb(30, 130, 60)));
                                     if ui.small_button("重新安装").clicked() {
-                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), String::new(), true);
+                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), item.sha256.to_string(), true);
                                     }
                                     if ui.small_button("卸载").clicked() {
                                         if let Err(e) = plugins::uninstall(&rec.id) { self.plugin_msg = e; }
@@ -1164,13 +1246,13 @@ impl App {
                                     ui.label(egui::RichText::new("▲ 上次解压不完整（仅清单）").small()
                                         .color(ui.visuals().warn_fg_color));
                                     if ui.button("重新下载修复").clicked() {
-                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), String::new(), true);
+                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), item.sha256.to_string(), true);
                                     }
                                     let _ = rec;
                                 }
                                 None => {
                                     if ui.button("下载并安装").clicked() {
-                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), String::new(), false);
+                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), item.sha256.to_string(), false);
                                     }
                                 }
                             }
@@ -1343,6 +1425,16 @@ impl App {
                 });
             }
             ui.separator();
+            ui.heading("本地 AI 引擎与模型自检");
+            if self.ai_status.is_none() {
+                self.ai_status = Some(crate::ai_local::probe(&self.settings));
+            }
+            if let Some(ai) = &self.ai_status {
+                for line in crate::ai_local::status_lines(ai) {
+                    ui.label(egui::RichText::new(line).small().weak());
+                }
+            }
+            ui.separator();
             ui.heading("支持格式转换矩阵（纯 Rust 原生）");
             for (src, dests) in crate::convert_engine::conversion_matrix() {
                 ui.label(format!(".{} → {}", src, dests.iter().map(|d| format!(".{}", d)).collect::<Vec<_>>().join(", ")));
@@ -1354,7 +1446,13 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("关于 WatermarkSuite · Rust 版");
             ui.label("纯 Rust 原生单文件 exe，无 bat / PowerShell 启动脚本，无中文乱码问题。");
-            ui.label("所有全局开关集中在「设置 → 全局设置」；插件网络下载、本机已下载浏览与复制集中在「设置 → 插件管理」。");
+            ui.label("所有全局开关集中在「设置 → 全局设置」，默认已按最佳效果预设；AI 引擎与模型全本地化，云端后端默认关闭。");
+            ui.label("插件与本地模型下载、本机已下载浏览与复制集中在「设置 → 插件管理」。");
+            ui.separator();
+            ui.heading("本地模型与下载说明");
+            ui.label("· AI 引擎与模型页显示本地权重、Ollama 服务、OCR/检测实际生效后端，支持一键拉取 Ollama 本地模型。");
+            ui.label("· 插件管理内置 RapidOCR PP-OCRv4 ONNX 权重（带 SHA-256 校验）与 5 个参考源码包，支持自定义直链。");
+            ui.label("· 下载的 .onnx/.pt/.pth/.safetensors 权重自动同步到 models/，由本地 Python/二进制插件调用，不上传云端。");
             ui.separator();
             ui.heading("使用说明");
             ui.label("1. 「文件」→ 添加文件/文件夹；2. 从顶部菜单选择处理功能；3. 右侧配置策略、设备与区域；4. 点击「开始处理」。");

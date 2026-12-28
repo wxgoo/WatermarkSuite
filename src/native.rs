@@ -433,21 +433,37 @@ pub fn layer_b(src: &Path, opts: &TaskOptions, settings: &Settings, log: &LogFn)
     );
     match settings.rewrite_backend.as_str() {
         "ollama" => {
+            let model = if settings.rewrite_model.trim().is_empty() { "qwen2.5:7b" } else { settings.rewrite_model.trim() };
             let body = serde_json::json!({
-                "model": if settings.rewrite_model.is_empty() { "qwen2.5:7b" } else { &settings.rewrite_model },
+                "model": model,
                 "prompt": prompt,
                 "stream": false
             });
-            let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(90)).build()
-                .map_err(|e| e.to_string())?;
-            let resp = client.post(format!("{}/api/generate", settings.rewrite_endpoint.trim_end_matches('/')))
-                .json(&body).send().map_err(|e| format!("Ollama 请求失败：{}", e))?;
-            let val: serde_json::Value = resp.json().map_err(|e| e.to_string())?;
+            let fallback = |reason: &str, log: &LogFn| -> Result<PathBuf, String> {
+                log(format!("Layer B: 本地 Ollama 不可用（{}），自动回退导出改写提示词", reason));
+                let dst = output_path(src, settings, Some("_重写提示词"));
+                let dst = dst.with_extension("txt");
+                write_output(src, &dst, prompt.as_bytes(), settings).map_err(|e| e.to_string())?;
+                Ok(dst)
+            };
+            let client = match reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(90)).build() {
+                Ok(c) => c,
+                Err(e) => return fallback(&e.to_string(), log),
+            };
+            let resp = match client.post(format!("{}/api/generate", settings.rewrite_endpoint.trim_end_matches('/')))
+                .json(&body).send() {
+                Ok(r) => r,
+                Err(e) => return fallback(&format!("{} 未就绪：{}", model, e), log),
+            };
+            let val: serde_json::Value = match resp.json() {
+                Ok(v) => v,
+                Err(e) => return fallback(&e.to_string(), log),
+            };
             let rewritten = val.get("response").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            if rewritten.is_empty() { return Err("Ollama 返回空内容".into()); }
+            if rewritten.is_empty() { return fallback("返回空内容", log); }
             let dst = output_path(src, settings, None);
             write_output(src, &dst, rewritten.as_bytes(), settings).map_err(|e| e.to_string())?;
-            log("Layer B: 本地 Ollama 重写完成".into());
+            log(format!("Layer B: 本地 Ollama（{}）重写完成", model));
             Ok(dst)
         }
         "none" => {

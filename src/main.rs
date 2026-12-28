@@ -1,6 +1,7 @@
 //! WatermarkSuite · Rust 原生水印清理集成工作台（单文件 exe，无 bat/ps，无黑色控制台窗口）
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ai_local;
 mod catalog;
 mod common;
 mod convert_engine;
