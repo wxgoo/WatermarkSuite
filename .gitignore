@@ -5,3 +5,5 @@ settings.toml
 *.tmp
 .DS_Store
 Thumbs.db
+/WatermarkSuite_v*.exe
+/WatermarkSuite_v*_win64.zip
