@@ -1047,17 +1047,20 @@ impl App {
         });
         ui.separator();
         let group = GROUPS.get(self.settings_group).unwrap_or(&GROUPS[0]);
+        ui.label(egui::RichText::new("每项下方灰色小字说明该开关/选项的功能；下拉框选项后附能力提示，修改后即时生效并自动保存。").small().weak());
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading(group.0);
             for field in group.1 {
+                let cur = self.settings.get_str(field.key);
+                let mut val = cur.clone();
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(field.label).strong());
-                    let cur = self.settings.get_str(field.key);
-                    let mut val = cur.clone();
+                    ui.label(egui::RichText::new(field.label).strong())
+                        .on_hover_text(field.desc);
                     let changed = match field.kind {
                         FieldKind::Bool => {
                             let mut b = cur == "true";
-                            let c = ui.checkbox(&mut b, "").changed();
+                            let text = if b { "开" } else { "关" };
+                            let c = ui.checkbox(&mut b, text).changed();
                             if c { val = b.to_string(); }
                             c
                         }
@@ -1076,11 +1079,17 @@ impl App {
                         FieldKind::Choice(choices) => {
                             let mut picked = cur.clone();
                             let mut c = false;
+                            let h0 = settings::choice_hint(field.key, &picked);
+                            let selected = if h0.is_empty() { picked.clone() } else { format!("{} · {}", picked, h0) };
                             egui::ComboBox::from_id_salt(field.key)
-                                .selected_text(&picked)
+                                .selected_text(selected)
+                                .width(420.0)
                                 .show_ui(ui, |ui| {
                                     for ch in choices {
-                                        if ui.selectable_value(&mut picked, (*ch).to_string(), *ch).clicked() { c = true; }
+                                        let hint = settings::choice_hint(field.key, ch);
+                                        let label = if hint.is_empty() { (*ch).to_string() }
+                                            else { format!("{} · {}", ch, hint) };
+                                        if ui.selectable_value(&mut picked, (*ch).to_string(), label).clicked() { c = true; }
                                     }
                                 });
                             if c { val = picked; }
@@ -1103,6 +1112,15 @@ impl App {
                         let _ = self.settings.save();
                     }
                 });
+                ui.label(egui::RichText::new(format!("　{}", field.desc)).small().weak());
+                if let FieldKind::Choice(_) = field.kind {
+                    let h = settings::choice_hint(field.key, &val);
+                    if !h.is_empty() {
+                        ui.label(egui::RichText::new(format!("　· 当前「{}」：{}", val, h)).small()
+                            .color(ui.visuals().hyperlink_color));
+                    }
+                }
+                ui.add_space(2.0);
             }
         });
     }
@@ -1124,34 +1142,44 @@ impl App {
 
         // 1) 网络下载插件
         ui.collapsing("① 网络下载插件（内置目录 + 自定义直链）", |ui| {
-            egui::ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(230.0).show(ui, |ui| {
                 for (i, item) in CATALOG.iter().enumerate() {
+                    let installed = plugins::find_installed(item.id, item.url);
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             ui.selectable_value(&mut self.selected_catalog, i, item.name);
-                            if ui.button("下载并安装").clicked() {
-                                self.plugin_busy = true;
-                                self.plugin_msg = format!("开始下载：{}", item.name);
-                                let (tx, rx) = mpsc::channel();
-                                self.plugin_rx = Some(rx);
-                                let url = item.url.to_string();
-                                let name = item.name.to_string();
-                                let done_tx = tx.clone();
-                                let logger = make_logger(Some(tx.clone()));
-                                let ctx2 = ctx.clone();
-                                std::thread::spawn(move || {
-                                    let res = plugins::install_from_url(&url, item.id, "", &logger);
-                                    match res {
-                                        Ok(r) => logger(format!("✓ 安装成功：{}（{}）", r.name, r.dir)),
-                                        Err(e) => logger(format!("✗ 下载/安装失败：{}", e)),
+                            match &installed {
+                                Some((rec, true)) => {
+                                    ui.label(egui::RichText::new("√ 已下载").small()
+                                        .color(egui::Color32::from_rgb(30, 130, 60)));
+                                    if ui.small_button("重新安装").clicked() {
+                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), String::new(), true);
                                     }
-                                    let _ = done_tx.send("__DONE__".into());
-                                    ctx2.request_repaint();
-                                });
+                                    if ui.small_button("卸载").clicked() {
+                                        if let Err(e) = plugins::uninstall(&rec.id) { self.plugin_msg = e; }
+                                        else { self.plugin_msg = format!("已卸载插件：{}", rec.name); }
+                                    }
+                                }
+                                Some((rec, false)) => {
+                                    ui.label(egui::RichText::new("▲ 上次解压不完整（仅清单）").small()
+                                        .color(ui.visuals().warn_fg_color));
+                                    if ui.button("重新下载修复").clicked() {
+                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), String::new(), true);
+                                    }
+                                    let _ = rec;
+                                }
+                                None => {
+                                    if ui.button("下载并安装").clicked() {
+                                        self.spawn_plugin_install(ctx, item.url.to_string(), item.id.to_string(), String::new(), false);
+                                    }
+                                }
                             }
                         });
                         ui.label(egui::RichText::new(format!("[{}] {}", item.category, item.desc)).small());
                         ui.label(egui::RichText::new(item.url).small());
+                        if let Some((rec, true)) = &installed {
+                            ui.label(egui::RichText::new(format!("已安装位置：{}", rec.dir)).small().weak());
+                        }
                     });
                 }
             });
@@ -1166,23 +1194,8 @@ impl App {
                     if self.custom_url.trim().is_empty() {
                         self.plugin_msg = "请先输入下载地址".into();
                     } else {
-                        self.plugin_busy = true;
-                        let (tx, rx) = mpsc::channel();
-                        self.plugin_rx = Some(rx);
-                        let url = self.custom_url.clone();
-                        let sha = self.custom_sha.clone();
-                        let done_tx = tx.clone();
-                        let logger = make_logger(Some(tx.clone()));
-                        let ctx2 = ctx.clone();
-                        std::thread::spawn(move || {
-                            let res = plugins::install_from_url(&url, &url, &sha, &logger);
-                            match res {
-                                Ok(r) => logger(format!("✓ 安装成功：{}", r.name)),
-                                Err(e) => logger(format!("✗ 失败：{}", e)),
-                            }
-                            let _ = done_tx.send("__DONE__".into());
-                            ctx2.request_repaint();
-                        });
+                        let url = self.custom_url.trim().to_string();
+                        self.spawn_plugin_install(ctx, url.clone(), url, self.custom_sha.trim().to_string(), false);
                     }
                 }
             });
@@ -1239,16 +1252,33 @@ impl App {
         });
 
         // 3) 已安装插件
-        ui.collapsing(format!("③ 已安装插件（{}）", plugins::list_plugins().len()), |ui| {
-            let list = plugins::list_plugins();
+        let installed_list = plugins::list_plugins();
+        ui.collapsing(format!("③ 已安装插件（{}）", installed_list.len()), |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("清理重复/失效项").clicked() {
+                    let (dirs, regs) = plugins::cleanup_duplicates();
+                    self.plugin_msg = format!("已清理重复目录 {} 个、失效登记 {} 条", dirs, regs);
+                }
+                if ui.small_button("刷新列表").clicked() {
+                    self.plugin_msg = format!("已刷新，共 {} 个插件", plugins::list_plugins().len());
+                }
+            });
             egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
-                for p in &list {
+                for p in &installed_list {
+                    let complete = plugins::dir_has_content(std::path::Path::new(&p.dir));
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
                             let mut on = p.enabled;
                             if ui.checkbox(&mut on, "").changed() { plugins::set_enabled(&p.id, on); }
                             ui.label(egui::RichText::new(&p.name).strong());
                             ui.label(egui::RichText::new(format!("[{} / {}]", p.kind, p.category)).weak());
+                            if !complete {
+                                ui.label(egui::RichText::new("▲ 仅清单，缺少文件").small()
+                                    .color(ui.visuals().warn_fg_color));
+                                if !p.url.is_empty() && ui.small_button("从缓存重新解压").clicked() {
+                                    self.spawn_plugin_install(ctx, p.url.clone(), p.id.clone(), String::new(), true);
+                                }
+                            }
                             if ui.small_button("打开目录").clicked() {
                                 let _ = no_console(std::process::Command::new("explorer")).arg(&p.dir).spawn();
                             }
@@ -1261,11 +1291,39 @@ impl App {
                         ui.label(egui::RichText::new(p.dir.as_str()).small());
                     });
                 }
-                if list.is_empty() { ui.label("尚未安装插件，可从上方网络下载或浏览本机导入"); }
+                if installed_list.is_empty() { ui.label("尚未安装插件，可从上方网络下载或浏览本机导入"); }
             });
         });
         ui.separator();
         ui.label(egui::RichText::new(&self.plugin_msg).small());
+    }
+
+    /// 在后台线程中下载/重新安装插件；已安装或已有缓存时自动跳过下载
+    fn spawn_plugin_install(&mut self, ctx: &egui::Context, url: String, label: String, sha: String, force: bool) {
+        if self.plugin_busy {
+            self.plugin_msg = "已有插件下载任务正在进行，请稍候".into();
+            return;
+        }
+        self.plugin_busy = true;
+        self.plugin_msg = if force { format!("重新安装：{}", label) } else { format!("检查/下载：{}", label) };
+        let (tx, rx) = mpsc::channel();
+        self.plugin_rx = Some(rx);
+        let done_tx = tx.clone();
+        let logger = make_logger(Some(tx.clone()));
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = if force {
+                plugins::reinstall_from_url(&url, &label, &sha, &logger)
+            } else {
+                plugins::install_from_url(&url, &label, &sha, &logger)
+            };
+            match res {
+                Ok(r) => logger(format!("√ 插件就绪：{}（{}）", r.name, r.dir)),
+                Err(e) => logger(format!("✗ 插件下载/安装失败：{}", e)),
+            }
+            let _ = done_tx.send("__DONE__".into());
+            ctx2.request_repaint();
+        });
     }
 
     fn plugin_logger(&self, ctx: &egui::Context) -> LogFn {

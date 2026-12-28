@@ -133,8 +133,16 @@ fn run_cli(args: &[String], settings: &Settings) {
         let list = plugins::list_plugins();
         log(format!("已安装插件 {} 个：", list.len()));
         for p in list {
-            log(format!("  {} | {} | {} | {} | enabled={}", p.id, p.name, p.kind, p.dir, p.enabled));
+            let complete = plugins::dir_has_content(std::path::Path::new(&p.dir));
+            log(format!("  {} | {} | {} | {} | enabled={} | {}",
+                p.id, p.name, p.kind, p.dir, p.enabled,
+                if complete { "文件完整" } else { "仅清单(缺少实际文件)" }));
         }
+        return;
+    }
+    if has("--cleanup-plugins") {
+        let (dirs, regs) = plugins::cleanup_duplicates();
+        log(format!("已清理重复目录 {} 个、失效登记 {} 条", dirs, regs));
         return;
     }
     if has("--scan-plugins") {
