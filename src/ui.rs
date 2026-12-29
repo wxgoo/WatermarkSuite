@@ -271,7 +271,7 @@ impl TaskKind {
                     _ => (
                         "PDF 工具箱：选择具体工具后按参数批量处理。",
                         &["选择工具与参数", "执行纯 Rust 处理", "按输出策略另存"][..],
-                        &["从「PDF 工具箱」菜单可直接选择具体工具"][..],
+                        &["从「文档处理 → PDF 工具箱」分组可直接选择具体工具"][..],
                     ),
                 };
                 TaskInfo {
@@ -733,10 +733,38 @@ impl App {
                     if ui.button("打开输出目录").clicked() { action = Some(MenuAction::OpenOutput); ui.close_menu(); }
                 });
                 ui.menu_button("文档处理(D)", |ui| {
+                    ui.label(egui::RichText::new("── PDF 去水印与清理 ──").strong().small());
                     if ui.button("PDF 智能去水印（自动链）").clicked() { action = Some(MenuAction::Op("pdf".into(), "auto".into())); ui.close_menu(); }
                     if ui.button("PDF 水印分析 / 候选检测").clicked() { action = Some(MenuAction::Op("analyze".into(), "".into())); ui.close_menu(); }
                     if ui.button("PDF 元数据与来源标记清理").clicked() { action = Some(MenuAction::Op("pdf".into(), "metadata".into())); ui.close_menu(); }
                     ui.separator();
+                    ui.label(egui::RichText::new("── PDF 工具箱 ──").strong().small());
+                    let items: &[(&str, &'static str, &'static str)] = &[
+                        ("scan-clean", "扫描件清理（去底色/透印/裁纸/纠偏）", "background,showthrough,crop"),
+                        ("colored-handwriting", "去除彩色笔迹 / 彩色水印", "red,tol=45,protect-text"),
+                        ("page-ops", "页面整理（拆分/提取/旋转/裁剪/重排）", "extract:1-3"),
+                        ("compress", "PDF 压缩优化", "dpi=150,quality=75"),
+                        ("add-watermark", "添加文字 / 图片水印", "opacity=0.22,size=48,angle=30,tile"),
+                        ("add-page-number", "添加页码", "pos=bottom-center,size=12,start=1,format={n}/{total}"),
+                        ("add-header-footer", "添加页眉页脚", "header=纸序;footer=内部资料"),
+                        ("pdf-to-xlsx", "PDF 转 Excel (.xlsx)", ""),
+                    ];
+                    for (id, label, param) in items {
+                        if ui.button(*label).clicked() {
+                            action = Some(MenuAction::PdfTool(id, param));
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("合并队列中的多个 PDF").clicked() {
+                        action = Some(MenuAction::PdfTool("merge", ""));
+                        ui.close_menu();
+                    }
+                    if ui.button("交叉合并两个 PDF (A1,B1,A2,B2)").clicked() {
+                        action = Some(MenuAction::PdfTool("interleave", ""));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("── Word 文档 ──").strong().small());
                     if ui.button("Word 7 类水印 + 隐藏字符清理").clicked() { action = Some(MenuAction::Op("word".into(), "".into())); ui.close_menu(); }
                 });
                 ui.menu_button("图像处理(I)", |ui| {
@@ -782,33 +810,6 @@ impl App {
                                 }
                             }
                         });
-                    }
-                });
-                ui.menu_button("PDF 工具箱(P)", |ui| {
-                    let items: &[(&str, &'static str, &'static str)] = &[
-                        ("scan-clean", "扫描件清理（去底色/透印/裁纸/纠偏）", "background,showthrough,crop"),
-                        ("colored-handwriting", "去除彩色笔迹 / 彩色水印", "red,tol=45,protect-text"),
-                        ("page-ops", "页面整理（拆分/提取/旋转/裁剪/重排）", "extract:1-3"),
-                        ("compress", "PDF 压缩优化", "dpi=150,quality=75"),
-                        ("add-watermark", "添加文字 / 图片水印", "opacity=0.22,size=48,angle=30,tile"),
-                        ("add-page-number", "添加页码", "pos=bottom-center,size=12,start=1,format={n}/{total}"),
-                        ("add-header-footer", "添加页眉页脚", "header=纸序;footer=内部资料"),
-                        ("pdf-to-xlsx", "PDF 转 Excel (.xlsx)", ""),
-                    ];
-                    for (id, label, param) in items {
-                        if ui.button(*label).clicked() {
-                            action = Some(MenuAction::PdfTool(id, param));
-                            ui.close_menu();
-                        }
-                    }
-                    ui.separator();
-                    if ui.button("合并队列中的多个 PDF").clicked() {
-                        action = Some(MenuAction::PdfTool("merge", ""));
-                        ui.close_menu();
-                    }
-                    if ui.button("交叉合并两个 PDF (A1,B1,A2,B2)").clicked() {
-                        action = Some(MenuAction::PdfTool("interleave", ""));
-                        ui.close_menu();
                     }
                 });
                 ui.menu_button("工作流(W)", |ui| {
