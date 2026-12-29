@@ -1,7 +1,7 @@
 //! 统一任务路由与批处理
 use crate::common::{ext_of, kind_of, output_path, LogFn, TaskOptions};
 use crate::settings::Settings;
-use crate::{convert_engine, native, pdf_engine, video_engine, word_engine};
+use crate::{convert_engine, native, pdf_engine, pdf_tools, video_engine, word_engine};
 use std::path::{Path, PathBuf};
 
 pub fn run_batch(files: &[PathBuf], opts: &TaskOptions, settings: &Settings, log: &LogFn) -> Vec<Result<PathBuf, String>> {
@@ -9,6 +9,23 @@ pub fn run_batch(files: &[PathBuf], opts: &TaskOptions, settings: &Settings, log
         let fmt = if opts.dest_fmt.is_empty() { "txt".into() } else { opts.dest_fmt.clone() };
         convert_engine::convert_files(files, &fmt, settings, log);
         return files.iter().map(|f| Ok(f.clone())).collect();
+    }
+    if let Some(interleave) = pdf_tools::is_multi_pdf_tool(opts) {
+        let pdfs: Vec<PathBuf> = files.iter().filter(|f| pdf_tools::ext_matches(f)).cloned().collect();
+        if pdfs.len() < 2 {
+            log("✗ 合并 / 交叉合并至少需要 2 个 PDF 文件".into());
+            return vec![Err("合并 / 交叉合并至少需要 2 个 PDF 文件".into())];
+        }
+        match pdf_tools::merge_pdfs(&pdfs, interleave, settings, log) {
+            Ok(p) => {
+                log(format!("✓ 合并完成 → {}", p.display()));
+                return vec![Ok(p)];
+            }
+            Err(e) => {
+                log(format!("✗ {}", e));
+                return vec![Err(e)];
+            }
+        }
     }
     log(format!("共 {} 个文件，操作：{}", files.len(), opts.op));
     let mut results = Vec::new();
@@ -34,7 +51,7 @@ fn op_name(op: &str, src: &Path) -> &'static str {
         "pdf" => "PDF智能链", "word" => "Word-7类+扩展", "image" => "图像谐波修复",
         "video" => "视频去水印", "metadata" => "元数据清理", "invisible" => "Layer A",
         "layer-b" => "Layer B", "analyze" | "pdf-analyze" => "PDF分析",
-        "tool-box" => "PDF工具箱", "provenance" => "来源标记检查",
+        "tool-box" | "pdf-tool" => "PDF工具箱", "provenance" => "来源标记检查",
         _ => match kind_of(src) {
             "pdf" => "PDF智能链", "word" => "Word-7类+扩展", "image" => "图像谐波修复",
             "video" => "视频去水印", "text" => "文本清理", _ => "通用",
@@ -75,6 +92,10 @@ pub fn run_one(src: &Path, opts: &TaskOptions, settings: &Settings, log: &LogFn)
             let _ = std::fs::copy(src, &dst);
             native::strip_metadata(&dst, log)?;
             Ok(dst)
+        }
+        "pdf-tool" | "pdf_tool" => {
+            let outs = pdf_tools::run_pdf_tool(src, opts, settings, log)?;
+            outs.into_iter().next().ok_or_else(|| "PDF 工具未产生输出".to_string())
         }
         "tool-box" => {
             let dst = output_path(src, settings, None);

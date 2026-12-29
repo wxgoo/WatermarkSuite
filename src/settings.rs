@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const APP_NAME: &str = "WatermarkSuite";
-pub const APP_VERSION: &str = "1.2.8";
+pub const APP_VERSION: &str = "1.3.0";
 pub const APP_TITLE: &str = "WatermarkSuite · Rust 水印清理集成工作台";
 
 pub fn exe_dir() -> PathBuf {

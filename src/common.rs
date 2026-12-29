@@ -94,6 +94,7 @@ pub fn backup_file(path: &Path) -> std::io::Result<PathBuf> {
     Ok(bak)
 }
 
+/// 同步上游 Windows 修复：文件被短暂占用时（WinError 32）重试原子替换
 pub fn write_output(_src: &Path, dst: &Path, bytes: &[u8], settings: &Settings) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
@@ -101,8 +102,21 @@ pub fn write_output(_src: &Path, dst: &Path, bytes: &[u8], settings: &Settings) 
     if settings.output_mode == "overwrite" && settings.backup_before_overwrite && dst.exists() {
         backup_file(dst)?;
     }
-    std::fs::write(dst, bytes)?;
-    Ok(())
+    let mut last_err = None;
+    for attempt in 0..4 {
+        let mut tmp = dst.as_os_str().to_os_string();
+        tmp.push(format!(".ws_tmp_{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        match std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, dst)) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(30 * (attempt + 1)));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("写入失败")))
 }
 
 /// 归一化区域 x0,y0,x1,y1（0..1000）
@@ -137,7 +151,8 @@ pub fn norm_to_abs(r: &Region, w: u32, h: u32) -> (i32, i32, i32, i32) {
     (x0.min(x1), y0.min(y1), x0.max(x1).max(x0 + 1), y0.max(y1).max(y0 + 1))
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TaskOptions {
     pub op: String,
     pub method: String,
@@ -147,6 +162,11 @@ pub struct TaskOptions {
     pub keywords: String,
     pub dest_fmt: String,
     pub plugin_id: String,
+    /// PDF 工具箱：工具名与工具参数（页范围/选项等）
+    #[serde(default)]
+    pub pdf_tool: String,
+    #[serde(default)]
+    pub pdf_param: String,
 }
 
 impl TaskOptions {

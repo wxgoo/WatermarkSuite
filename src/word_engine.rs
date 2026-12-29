@@ -21,6 +21,16 @@ pub fn clean_docx(src: &Path, opts: &TaskOptions, settings: &Settings, log: &Log
     let mut hits = Vec::new();
     let mut out_entries = Vec::new();
     for (name, data) in entries {
+        if name == "docProps/app.xml" {
+            // 同步上游修复：保留 <AppVersion>，避免 Microsoft Word 提示 "unreadable content"
+            if let Some(minimal) = preserve_app_version(&data) {
+                out_entries.push((name, minimal));
+                hits.push("docProps/app.xml 仅保留 AppVersion".into());
+            } else {
+                hits.push(format!("{} 来源属性", name));
+            }
+            continue;
+        }
         if name.starts_with("customXml/") || name.starts_with("docProps/") {
             hits.push(format!("{} 来源属性", name));
             continue;
@@ -112,6 +122,21 @@ pub fn clean_docx(src: &Path, opts: &TaskOptions, settings: &Settings, log: &Log
     log(format!("Word-7类+扩展：命中 {} 处（{}）", hits.len(),
         if hits.is_empty() { "未发现明显水印".to_string() } else { hits.iter().take(3).cloned().collect::<Vec<_>>().join("；") }));
     Ok(dst)
+}
+
+/// 仅保留 Office 最小 app.xml 中的 <AppVersion>
+pub fn preserve_app_version(data: &[u8]) -> Option<Vec<u8>> {
+    let text = String::from_utf8_lossy(data);
+    let re = Regex::new(r"(?is)<AppVersion[^>]*>([^<]*)</AppVersion>").ok()?;
+    let version = re.captures(&text)?.get(1)?.as_str().trim();
+    if version.is_empty() { return None; }
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+         <Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\">\
+         <AppVersion>{}</AppVersion></Properties>",
+        version.replace('&', "&amp;").replace('<', "&lt;")
+    );
+    Some(xml.into_bytes())
 }
 
 fn strip_watermark_shapes(xml: &str, keywords: &[String]) -> String {

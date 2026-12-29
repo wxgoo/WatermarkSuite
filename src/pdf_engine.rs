@@ -12,7 +12,7 @@ pub fn analyze_pdf(path: &Path, keywords: &[String]) -> Result<Vec<String>, Stri
         for cid in doc.get_page_contents(*pid) {
             let Ok(obj) = doc.get_object(cid) else { continue };
             let Ok(stream) = obj.as_stream() else { continue };
-            let Ok(content) = stream.decompressed_content() else { continue };
+            let Ok(content) = stream.get_plain_content() else { continue };
             for text in extract_texts(&content) {
                 let hit_kw = keywords.iter().any(|k| !k.is_empty() && text.to_lowercase().contains(&k.to_lowercase()));
                 if hit_kw || looks_like_watermark(&text) {
@@ -50,7 +50,7 @@ pub fn clean_pdf(src: &Path, dst: &Path, method: &str, opts: &TaskOptions,
     let keywords = opts.keyword_list(settings);
     let gray_limit = (settings.pdf_gray_threshold as f32 / 255.0).max(0.1);
     let method = if method.is_empty() { settings.pdf_default_method.clone() } else { method.to_string() };
-    let chain: Vec<&str> = match method.as_str() {
+    let mut chain: Vec<&str> = match method.as_str() {
         "auto" => vec!["stream", "ocg", "opacity", "redact", "metadata"],
         "stream" => vec!["stream"],
         "text" => vec!["text"],
@@ -60,8 +60,10 @@ pub fn clean_pdf(src: &Path, dst: &Path, method: &str, opts: &TaskOptions,
         "redact" => vec!["redact"],
         "cover" => vec!["cover"],
         "metadata" => vec!["metadata"],
+        "deep" => vec!["stream", "ocg", "opacity", "redact", "metadata", "deep"],
         _ => vec!["stream", "metadata"],
     };
+    if method == "auto" && settings.pdf_deep_clean_chain { chain.push("deep"); }
     let mut removed_ops = 0usize;
     let mut covered = 0usize;
     let regions = opts.regions();
@@ -75,7 +77,7 @@ pub fn clean_pdf(src: &Path, dst: &Path, method: &str, opts: &TaskOptions,
                     for cid in cids {
                         let Ok(obj) = doc.get_object(cid).cloned() else { continue };
                         let Ok(stream) = obj.as_stream() else { continue };
-                        let Ok(content) = stream.decompressed_content() else { continue };
+                        let Ok(content) = stream.get_plain_content() else { continue };
                         let filtered = filter_content_stream(&content, &keywords, gray_limit, step);
                         let n = content.len().saturating_sub(filtered.len());
                         if n > 0 {
@@ -155,7 +157,49 @@ pub fn clean_pdf(src: &Path, dst: &Path, method: &str, opts: &TaskOptions,
     write_output(src, &dst, &bytes, settings).map_err(|e| e.to_string())?;
     log(format!("PDF {} | 命中内容流×{} | 覆盖区域×{} | 关键词×{}",
         chain.join("→"), removed_ops, covered, keywords.len()));
+    // 同步上游 v0.7.0：结构重写 + 嵌入图像深清（可选，工具不存在时自动跳过）
+    if chain.contains(&"deep") {
+        let _ = deep_clean_chain(&dst, log);
+    }
     Ok(dst)
+}
+
+fn deep_clean_chain(pdf: &Path, log: &LogFn) -> Result<(), String> {
+    let tmp_dir = std::env::temp_dir().join(format!("ws_deep_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let mut cur = pdf.to_path_buf();
+    let qpdf = crate::video_engine::which("qpdf");
+    let gs = crate::video_engine::which("gswin64c")
+        .or_else(|| crate::video_engine::which("gswin32c"))
+        .or_else(|| crate::video_engine::which("gs"));
+    if let Some(ref qpdf) = qpdf {
+        let out = tmp_dir.join("linearized.pdf");
+        let status = crate::common::no_console(std::process::Command::new(qpdf))
+            .args(["--linearize", &cur.to_string_lossy(), &out.to_string_lossy()])
+            .status().map_err(|e| e.to_string())?;
+        if status.success() && out.exists() && out.metadata().map(|m| m.len()).unwrap_or(0) > 100 {
+            std::fs::copy(&out, pdf).map_err(|e| e.to_string())?;
+            cur = pdf.to_path_buf();
+            log("PDF 深度链：qpdf --linearize 结构重写完成（清除残留元数据 bytes）".into());
+        }
+    }
+    if let Some(ref gs) = gs {
+        let out = tmp_dir.join("deep.pdf");
+        let status = crate::common::no_console(std::process::Command::new(gs))
+            .args(["-sDEVICE=pdfwrite", "-dPDFSETTINGS=/prepress", "-dDetectDuplicateImages=true",
+                   "-dCompressFonts=true", "-dNOPAUSE", "-dBATCH", "-q",
+                   &format!("-sOutputFile={}", out.to_string_lossy()), &cur.to_string_lossy()])
+            .status().map_err(|e| e.to_string())?;
+        if status.success() && out.exists() && out.metadata().map(|m| m.len()).unwrap_or(0) > 100 {
+            std::fs::copy(&out, pdf).map_err(|e| e.to_string())?;
+            log("PDF 深度链：Ghostscript pdfwrite 嵌入图像重编码完成".into());
+        }
+    }
+    if qpdf.is_none() && gs.is_none() {
+        log("PDF 深度链：本机未安装 qpdf / Ghostscript，已使用纯 Rust 原生清理结果".into());
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
 }
 
 fn page_media_box(page: &Dictionary) -> (u32, u32) {
@@ -235,7 +279,7 @@ fn has_text_op(line: &str) -> bool {
 }
 
 /// 提取一行中所有 PDF 字符串操作数并解码（支持 [<hex>]TJ / (literal) Tj）
-fn extract_display_text(line: &str) -> String {
+pub fn extract_display_text(line: &str) -> String {
     let bytes = line.as_bytes();
     let mut out = String::new();
     let mut i = 0usize;
@@ -343,7 +387,7 @@ pub fn pdf_to_text(src: &Path) -> Result<String, String> {
         for cid in doc.get_page_contents(pid) {
             if let Ok(obj) = doc.get_object(cid) {
                 if let Ok(st) = obj.as_stream() {
-                    if let Ok(c) = st.decompressed_content() {
+                    if let Ok(c) = st.get_plain_content() {
                         for t in extract_texts(&c) { out.push_str(&t); out.push('\n'); }
                     }
                 }

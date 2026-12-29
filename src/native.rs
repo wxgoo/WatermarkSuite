@@ -14,26 +14,35 @@ pub struct InvisibleReport {
     pub space: usize,
     pub variation: usize,
     pub private_use: usize,
+    pub noncharacter: usize,
+    pub bom_preserved: bool,
 }
 
 impl InvisibleReport {
     pub fn total(&self) -> usize {
-        self.zero_width + self.bidi + self.space + self.variation + self.private_use
+        self.zero_width + self.bidi + self.space + self.variation + self.private_use + self.noncharacter
     }
     pub fn summary(&self) -> String {
-        format!("零宽字符×{}, 双向控制×{}, 异形空格×{}, 变体选择×{}, 私用区×{}",
-            self.zero_width, self.bidi, self.space, self.variation, self.private_use)
+        format!("零宽字符×{}, 双向控制×{}, 异形空格×{}, 变体选择×{}, 私用区×{}, 非字符×{}, 开头BOM保留={}",
+            self.zero_width, self.bidi, self.space, self.variation, self.private_use,
+            self.noncharacter, self.bom_preserved)
     }
 }
 
+/// 同步上游 v0.6.0/v0.7.0：扩展 Default_Ignorable 与 66 个 noncharacters，
+/// 保留特定文字系统的合法布局控制符（ZWNJ/ZWJ: U+200C/U+200D）。
 pub fn is_invisible(c: char) -> Option<&'static str> {
     let u = c as u32;
     match u {
-        0x200B..=0x200F | 0x2060..=0x206F | 0xFEFF => Some("zero_width"),
+        0x200B | 0x200E | 0x200F | 0x2060..=0x206F | 0xFEFF => Some("zero_width"),
+        0x034F | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180E | 0x3164 | 0xFFA0 | 0xFFF0..=0xFFF8 => Some("zero_width"),
         0x202A..=0x202E | 0x061C => Some("bidi"),
         0x00A0 | 0x1680 | 0x2000..=0x200A | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => Some("space"),
         0xFE00..=0xFE0F | 0xE0100..=0xE01EF => Some("variation"),
         0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD => Some("private_use"),
+        0xFDD0..=0xFDEF => Some("noncharacter"),
+        // 每个 Unicode 平面末尾的两个非字符（U+FFFE/U+FFFF 等，共 66 个）
+        n if (n & 0xFFFE) == 0xFFFE && n <= 0x10FFFF => Some("noncharacter"),
         _ => None,
     }
 }
@@ -41,13 +50,20 @@ pub fn is_invisible(c: char) -> Option<&'static str> {
 pub fn clean_invisible_text(text: &str) -> (String, InvisibleReport) {
     let mut rep = InvisibleReport::default();
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for (idx, c) in text.chars().enumerate() {
+        // 上游修复：文本开头的 UTF-8 BOM 是编码签名，清理时保留
+        if idx == 0 && c == '\u{FEFF}' {
+            out.push(c);
+            rep.bom_preserved = true;
+            continue;
+        }
         match is_invisible(c) {
-            Some("zero_width") => { rep.zero_width += 1; if c == '\u{00A0}' { out.push(' '); } }
+            Some("zero_width") => rep.zero_width += 1,
             Some("bidi") => rep.bidi += 1,
             Some("space") => { rep.space += 1; out.push(' '); }
             Some("variation") => rep.variation += 1,
             Some("private_use") => rep.private_use += 1,
+            Some("noncharacter") => rep.noncharacter += 1,
             _ => out.push(c),
         }
     }
@@ -60,10 +76,17 @@ pub fn clean_invisible_file(src: &Path, settings: &Settings, log: &LogFn) -> Res
         return Err(format!("不支持的文本类型：.{}", ext));
     }
     let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&bytes);
-    let (cleaned, rep) = clean_invisible_text(&text);
+    let (text, had_bom) = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(rest) => (String::from_utf8_lossy(rest).into_owned(), true),
+        None => (String::from_utf8_lossy(&bytes).into_owned(), false),
+    };
+    let (cleaned, mut rep) = clean_invisible_text(&text);
+    rep.bom_preserved = had_bom;
+    let mut final_bytes = Vec::with_capacity(cleaned.len() + 3);
+    if had_bom { final_bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]); }
+    final_bytes.extend_from_slice(cleaned.as_bytes());
     let dst = output_path(src, settings, None);
-    write_output(src, &dst, cleaned.as_bytes(), settings).map_err(|e| e.to_string())?;
+    write_output(src, &dst, &final_bytes, settings).map_err(|e| e.to_string())?;
     log(format!("Layer A: 移除隐形载体×{}（{}）", rep.total(), rep.summary()));
     Ok(dst)
 }
@@ -283,9 +306,72 @@ pub fn scan_provenance(src: &Path) -> Vec<String> {
                 if contains_ci(&bytes, kw) { found.push(format!("PDF 字段: {}", String::from_utf8_lossy(kw))); }
             }
         }
+        "mp4" | "mov" | "m4v" | "m4a" | "avif" | "heic" => {
+            // 同步上游 v0.7.0：识别 MP4/MOV/AVIF/HEIC 的 C2PA content-provenance uuid box
+            if has_bmff_c2pa(&bytes) { found.push("C2PA/JUMBF uuid box (content provenance)".into()); }
+            for kw in [b"c2pa".as_slice(), b"jumb".as_slice()] {
+                if contains_ci(&bytes, kw) { found.push(format!("容器标记: {}", String::from_utf8_lossy(kw))); }
+            }
+        }
         _ => {}
     }
     found
+}
+
+/// 扫描 ISO BMFF 容器中的 C2PA/JUMBF uuid box
+fn has_bmff_c2pa(bytes: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() {
+        let mut size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let mut hdr = 8usize;
+        if size == 1 {
+            if pos + 16 > bytes.len() { break; }
+            size = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            hdr = 16;
+        } else if size == 0 {
+            size = bytes.len() - pos;
+        }
+        if size < hdr || pos + size > bytes.len() { break; }
+        if &bytes[pos + 4..pos + 8] == b"uuid" {
+            let payload = &bytes[pos + hdr..pos + size];
+            let c2pa_uuid = [0xD8, 0xFE, 0xC3, 0xCB, 0x8D, 0x27, 0x4A, 0xD8,
+                             0x94, 0xA6, 0x51, 0x7C, 0x82, 0xEB, 0x44, 0x36];
+            if payload.starts_with(&c2pa_uuid) || contains_ci(payload, b"c2pa") || contains_ci(payload, b"jumb") {
+                return true;
+            }
+        }
+        pos += size;
+    }
+    false
+}
+
+/// 仅剥离 C2PA/JUMBF uuid box，保留其余所有 box（含 truncated tails）
+fn strip_bmff_c2pa(bytes: &[u8]) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut pos = 0usize;
+    let mut removed = 0usize;
+    let c2pa_uuid = [0xD8, 0xFE, 0xC3, 0xCB, 0x8D, 0x27, 0x4A, 0xD8,
+                     0x94, 0xA6, 0x51, 0x7C, 0x82, 0xEB, 0x44, 0x36];
+    while pos + 8 <= bytes.len() {
+        let mut size = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let mut hdr = 8usize;
+        if size == 1 {
+            if pos + 16 > bytes.len() { break; }
+            size = u64::from_be_bytes(bytes[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            hdr = 16;
+        } else if size == 0 {
+            size = bytes.len() - pos;
+        }
+        if size < hdr || pos + size > bytes.len() { break; }
+        let is_c2pa = &bytes[pos + 4..pos + 8] == b"uuid" && {
+            let payload = &bytes[pos + hdr..pos + size];
+            payload.starts_with(&c2pa_uuid) || contains_ci(payload, b"c2pa") || contains_ci(payload, b"jumb")
+        };
+        if is_c2pa { removed += 1; } else { out.extend_from_slice(&bytes[pos..pos + size]); }
+        pos += size;
+    }
+    if pos < bytes.len() { out.extend_from_slice(&bytes[pos..]); }
+    (out, removed)
 }
 
 pub fn strip_metadata(src: &Path, log: &LogFn) -> Result<usize, String> {
@@ -312,6 +398,16 @@ pub fn strip_metadata(src: &Path, log: &LogFn) -> Result<usize, String> {
                 for i in 0..za.len() {
                     let mut e = za.by_index(i).map_err(|e| e.to_string())?;
                     let name = e.name().to_string();
+                    if name == "docProps/app.xml" {
+                        let mut data = Vec::new();
+                        std::io::Read::read_to_end(&mut e, &mut data).map_err(|e| e.to_string())?;
+                        let out = crate::word_engine::preserve_app_version(&data).unwrap_or_default();
+                        if !out.is_empty() {
+                            zw.start_file(&name, opts).map_err(|e| e.to_string())?;
+                            std::io::Write::write_all(&mut zw, &out).map_err(|e| e.to_string())?;
+                        }
+                        continue;
+                    }
                     if name.starts_with("docProps/") || name.starts_with("customXml/") { continue; }
                     let mut data = Vec::new();
                     std::io::Read::read_to_end(&mut e, &mut data).map_err(|e| e.to_string())?;
@@ -326,6 +422,14 @@ pub fn strip_metadata(src: &Path, log: &LogFn) -> Result<usize, String> {
             let _ = crate::pdf_engine::clean_pdf(src, Path::new(src), "metadata", &TaskOptions::default(),
                 &crate::settings::Settings::default(), log)?;
         }
+        "mp4" | "mov" | "m4v" | "m4a" | "avif" | "heic" => {
+            let bytes = std::fs::read(src).map_err(|e| e.to_string())?;
+            let (out, removed) = strip_bmff_c2pa(&bytes);
+            if removed > 0 {
+                backup_or_write(src, &out)?;
+                log(format!("容器 C2PA/JUMBF uuid box 剥离：{} 个", removed));
+            }
+        }
         _ => return Ok(0),
     }
     let after = scan_provenance(src).len();
@@ -336,7 +440,21 @@ pub fn strip_metadata(src: &Path, log: &LogFn) -> Result<usize, String> {
 fn backup_or_write(src: &Path, data: &[u8]) -> Result<(), String> {
     let mut bak = src.as_os_str().to_os_string(); bak.push(".bak");
     let _ = std::fs::copy(src, PathBuf::from(bak));
-    std::fs::write(src, data).map_err(|e| e.to_string())
+    let mut last = String::new();
+    for attempt in 0..4 {
+        let mut tmp = src.as_os_str().to_os_string();
+        tmp.push(format!(".ws_tmp_{}", std::process::id()));
+        let tmp = PathBuf::from(tmp);
+        match std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, src)) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                last = e.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(30 * (attempt + 1)));
+            }
+        }
+    }
+    Err(last)
 }
 
 fn contains_ci(hay: &[u8], needle: &[u8]) -> bool {

@@ -1,6 +1,7 @@
 //! Rust 原生菜单式界面（egui）：全局设置与插件管理集成于设置界面
 use crate::catalog::CATALOG;
 use crate::common::{collect_files, human_size, kind_of, make_logger, no_console, LogFn, TaskOptions};
+use crate::pdf_tools::PDF_TOOL_CHOICES;
 use crate::plugins::{self, LocalCandidate, PluginRecord};
 use crate::settings::{self, FieldKind, Settings, GROUPS};
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily};
@@ -8,6 +9,34 @@ use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 
 const CONVERT_FORMATS: &[&str] = &["txt", "md", "html", "pdf", "docx", "json", "csv", "tsv", "yaml", "png", "jpg", "webp"];
+
+fn default_pdf_param(tool: &str) -> &'static str {
+    match tool {
+        "scan-clean" => "background,showthrough,crop",
+        "colored-handwriting" => "red,tol=45,protect-text",
+        "page-ops" => "extract:1-3",
+        "compress" => "dpi=150,quality=75",
+        "add-watermark" => "opacity=0.22,size=48,angle=30,tile",
+        "add-page-number" => "pos=bottom-center,size=12,start=1,format={n}/{total}",
+        "add-header-footer" => "header=纸序;footer=内部资料",
+        _ => "",
+    }
+}
+
+fn pdf_param_hint(tool: &str) -> &'static str {
+    match tool {
+        "scan-clean" => "选项：background / showthrough / crop / deskew；或 only=crop,deskew；或 nocrop",
+        "colored-handwriting" => "颜色：red / blue / green / cyan / magenta / yellow / #RRGGBB，可加 ,tol=45,no-protect",
+        "page-ops" => "操作:参数：extract:1-3 / delete:2 / rotate:90:1-3 / crop:100,100,900,900 / resize:A4 / reorder:3,1,2 / split:every=2 / split:1-2;3-4 / insert-blank:2",
+        "compress" => "dpi=150,quality=75（DPI 上限与 JPEG 质量）",
+        "add-watermark" => "opacity=0.22,size=48,angle=30,tile,color=#999999,image=图片路径；文字在「水印关键词」填写",
+        "add-page-number" => "pos=bottom-center|bottom-right|top-center…,size=12,start=1,format={n}/{total}",
+        "add-header-footer" => "header=标题;footer=页脚（文字也可填在「水印关键词」）",
+        "pdf-to-xlsx" => "无需参数；按文本坐标提取表格为 .xlsx",
+        "merge" | "interleave" => "无需参数；队列至少需要 2 个 PDF",
+        _ => "",
+    }
+}
 
 /// 用系统默认浏览器打开链接（无控制台窗口）
 fn open_url(url: &str) {
@@ -96,6 +125,7 @@ enum TaskKind {
     Video,       // 视频去水印：设备 + 算法 + 区域 + 插件 ID
     LayerB,      // 统计型文本水印重写：关键词
     Convert,     // 格式转换：目标格式
+    PdfTool,     // PDF 工具箱：工具 + 参数 + 页范围 + 区域
 }
 
 impl TaskKind {
@@ -109,6 +139,7 @@ impl TaskKind {
             TaskKind::Video => "当前任务配置 · 视频去水印",
             TaskKind::LayerB => "当前任务配置 · Layer B 文本水印重写",
             TaskKind::Convert => "当前任务配置 · 格式转换",
+            TaskKind::PdfTool => "当前任务配置 · PDF 工具箱",
         }
     }
 
@@ -122,17 +153,18 @@ impl TaskKind {
             TaskKind::Video => "支持 ffmpeg delogo、逐帧时序中值与 AI 插件修复；AI 算法需先安装对应插件/模型。",
             TaskKind::LayerB => "通过文本改写后端消除统计型水印特征；后端与模型在「设置 → 全局设置」中配置。",
             TaskKind::Convert => "按所选目标格式批量转换；支持的格式矩阵见「设置 → 环境与格式」。",
+            TaskKind::PdfTool => "借鉴纸序 PDF 思路的纯 Rust 工具箱：扫描件清理、彩色笔迹、页面整理、压缩、水印/页码、PDF 转 Excel。",
         }
     }
 
     fn uses_regions(self) -> bool {
-        matches!(self, TaskKind::Pdf | TaskKind::Image | TaskKind::Video)
+        matches!(self, TaskKind::Pdf | TaskKind::Image | TaskKind::Video | TaskKind::PdfTool)
     }
 
     /// 预期处理的文件类型（用于风险提示）
     fn expected_kind(self, op: &str) -> &'static str {
         match self {
-            TaskKind::PdfAnalyze | TaskKind::Pdf => "pdf",
+            TaskKind::PdfAnalyze | TaskKind::Pdf | TaskKind::PdfTool => "pdf",
             TaskKind::Word => "word",
             TaskKind::Image => "image",
             TaskKind::Video => "video",
@@ -143,7 +175,7 @@ impl TaskKind {
         }
     }
 
-    fn info(self, op: &str) -> TaskInfo {
+    fn info(self, op: &str, tool: &str) -> TaskInfo {
         match self {
             TaskKind::PdfAnalyze => TaskInfo {
                 summary: "检测 PDF 内容流、颜色、透明度与元数据中的水印候选，只读不改文件。",
@@ -194,6 +226,59 @@ impl TaskKind {
                 notes: &["目标已存在策略与「转换后删除原文件」开关见格式转换设置"],
                 setting_group: 6, extra_settings: false,
             },
+            TaskKind::PdfTool => {
+                let (summary, steps, notes) = match tool {
+                    "scan-clean" => (
+                        "去底色、减淡背面透印、裁纸与纠偏，作用于内嵌扫描图像与浅灰矢量层。",
+                        &["解码 PDF 内嵌图像 XObject", "提亮浅灰/泛黄背景、减弱透印", "可选裁白边与小角度纠偏"][..],
+                        &["默认开启去底色+透印+裁纸；deskew 需在参数中显式加入", "扫描图像页效果最佳，不破坏原文字层"][..],
+                    ),
+                    "colored-handwriting" => (
+                        "按颜色取样去除红/蓝/绿等彩色笔迹或彩色水印，保护黑色正文。",
+                        &["解析内嵌图像像素与矢量绘制指令", "按目标色系与容差命中", "命中像素置白并保留正文文字"][..],
+                        &["参数示例：red,tol=45,protect-text 或 #FF0000,tol=50", "可配合归一化区域限定处理范围"][..],
+                    ),
+                    "page-ops" => (
+                        "纯 Rust 页面整理：拆分、提取、删除、旋转、裁剪、重排、缩放、插入空白页。",
+                        &["按页范围解析目标页", "重组页面树与资源引用", "按输出策略另存副本"][..],
+                        &["参数示例：extract:1-3,5 / rotate:90:1-3 / crop:100,100,900,900", "裁剪保留文字层，不能用于安全脱敏"][..],
+                    ),
+                    "compress" => (
+                        "压缩未压缩内容流、重编码图像并降采样，减小 PDF 体积。",
+                        &["压缩 PDF 内容流", "按 DPI 上限重采样图像", "JPEG 质量重编码并写回"][..],
+                        &["参数示例：dpi=150,quality=75", "输出文件名追加 _优化，避免覆盖原件"][..],
+                    ),
+                    "add-watermark" => (
+                        "为每页添加可平铺、可调角度与透明度的文字或图片水印（中文由系统字体渲染）。",
+                        &["渲染水印文字/图片", "建立透明通道与透明度状态", "逐页叠加并另存"][..],
+                        &["水印文字在「水印关键词」栏填写；参数：opacity=0.22,size=48,angle=30,tile", "图片水印：image=完整图片路径"][..],
+                    ),
+                    "add-page-number" | "add-header-footer" => (
+                        "添加页码或页眉页脚，支持位置与格式模板。",
+                        &["解析位置与格式参数", "渲染文字位图", "逐页叠加输出"][..],
+                        &["页码参数：pos=bottom-center,size=12,start=1,format={n}/{total}", "页眉页脚：header=纸序;footer=内部资料"][..],
+                    ),
+                    "pdf-to-xlsx" => (
+                        "按文本坐标聚类成行与列，提取 PDF 表格到 .xlsx。",
+                        &["解析内容流文字与坐标", "按 Y 聚类成行、按 X 排序成列", "写出标准 OOXML 工作簿"][..],
+                        &["扫描件需先做 OCR 才有可提取文本；输出为 .xlsx"][..],
+                    ),
+                    "merge" | "interleave" => (
+                        "将队列中的多个 PDF 合并为一个，或按 A1,B1,A2,B2 交叉合并。",
+                        &["读取队列中的全部 PDF", "复制页与依赖资源", "按合并/交叉顺序输出"][..],
+                        &["至少选择 2 个 PDF；输出文件名追加 _合并 或 _交叉合并"][..],
+                    ),
+                    _ => (
+                        "PDF 工具箱：选择具体工具后按参数批量处理。",
+                        &["选择工具与参数", "执行纯 Rust 处理", "按输出策略另存"][..],
+                        &["从「PDF 工具箱」菜单可直接选择具体工具"][..],
+                    ),
+                };
+                TaskInfo {
+                    summary, formats: ".pdf", steps, notes,
+                    setting_group: 2, extra_settings: false,
+                }
+            }
             TaskKind::Plain => match op {
                 "invisible" => TaskInfo {
                     summary: "清理文本中的隐形 Unicode 载体（零宽字符、变体选择符等）。",
@@ -239,6 +324,9 @@ enum MenuAction {
     AddFolder,
     ClearFiles,
     OpenOutput,
+    PdfTool(&'static str, &'static str),
+    WorkflowWindow,
+    SaveWorkflow,
     CheckUpdate,
     Help,
     About,
@@ -285,6 +373,13 @@ pub struct App {
     region_text: String,
     show_regions: bool,
     dest_fmt: String,
+    // PDF 工具箱与工作流
+    pdf_tool: String,
+    pdf_param: String,
+    workflow_open: bool,
+    workflow_name: String,
+    workflow_selected: Option<usize>,
+    workflow_msg: String,
     // 自动更新状态
     update_open: bool,
     update_busy: bool,
@@ -346,6 +441,12 @@ impl App {
             region_text: String::new(),
             show_regions: false,
             dest_fmt: "md".into(),
+            pdf_tool: "scan-clean".into(),
+            pdf_param: "background,showthrough,crop".into(),
+            workflow_open: false,
+            workflow_name: String::new(),
+            workflow_selected: None,
+            workflow_msg: String::new(),
             update_open: false,
             update_busy: false,
             update_progress: 0.0,
@@ -366,6 +467,7 @@ impl App {
             "video" => TaskKind::Video,
             "layer-b" => TaskKind::LayerB,
             "convert" => TaskKind::Convert,
+            "pdf-tool" | "pdf_tool" => TaskKind::PdfTool,
             _ => TaskKind::Plain,
         }
     }
@@ -512,6 +614,29 @@ impl App {
                 let _ = std::fs::create_dir_all(&p);
                 let _ = no_console(std::process::Command::new("explorer")).arg(p).spawn();
             }
+            MenuAction::PdfTool(tool, param) => {
+                self.settings_open = false;
+                self.opts.op = "pdf-tool".into();
+                self.opts.method.clear();
+                self.opts.pdf_tool = tool.into();
+                self.opts.pdf_param = param.into();
+                self.pdf_tool = tool.into();
+                self.pdf_param = param.into();
+                self.opts.dest_fmt.clear();
+                self.show_regions = matches!(tool, "colored-handwriting" | "page-ops")
+                    && !self.region_text.trim().is_empty();
+                self.log(format!("已选择 PDF 工具：{}", crate::pdf_tools::tool_label(tool)));
+            }
+            MenuAction::WorkflowWindow => {
+                self.workflow_open = true;
+                self.workflow_msg = "选择一个工作流后点「运行」，或把当前任务配置保存为新工作流。".into();
+            }
+            MenuAction::SaveWorkflow => {
+                self.workflow_open = true;
+                self.workflow_name = format!("自定义流程 {}", chrono::Local::now().format("%H:%M"));
+                self.workflow_msg = format!("将当前任务（{}）作为工作流的第 1 步；可在窗口中继续保存。",
+                    crate::workflows::step_summary(&self.opts));
+            }
             MenuAction::CheckUpdate => {
                 self.update_open = true;
                 self.update_busy = true;
@@ -542,6 +667,10 @@ impl App {
         let kind = self.task_kind();
         self.opts.rects = if kind.uses_regions() { self.region_text.clone() } else { String::new() };
         self.opts.dest_fmt = if kind == TaskKind::Convert { self.dest_fmt.clone() } else { String::new() };
+        if kind == TaskKind::PdfTool {
+            self.opts.pdf_tool = self.pdf_tool.clone();
+            self.opts.pdf_param = self.pdf_param.clone();
+        }
         let files = collect_files(&self.files, self.settings.recursive,
             &self.settings.output_suffix, self.settings.skip_processed);
         if files.is_empty() {
@@ -558,6 +687,31 @@ impl App {
         let sender2 = self.log_tx.clone();
         std::thread::spawn(move || {
             crate::pipeline::run_batch(&files, &opts, &settings, &ui_log);
+            let _ = sender2.send("__DONE__".into());
+            ctx2.request_repaint();
+        });
+    }
+
+    fn start_workflow(&mut self, w: &crate::workflows::Workflow, ctx: &egui::Context) {
+        if self.running { return; }
+        let files = crate::workflows::resolve_files(&self.files, &self.settings);
+        if files.is_empty() {
+            self.log("工作流：队列中没有可处理的文件".into());
+            return;
+        }
+        self.running = true;
+        self.progress = 0.0;
+        self.progress_done = 0;
+        self.progress_total = files.len();
+        self.current_file.clear();
+        let w = w.clone();
+        let settings = self.settings.clone();
+        let sender = self.log_tx.clone();
+        let ui_log: LogFn = Arc::new(move |msg| { let _ = sender.send(msg); });
+        let ctx2 = ctx.clone();
+        let sender2 = self.log_tx.clone();
+        std::thread::spawn(move || {
+            crate::workflows::run(&files, &w, &settings, &ui_log, &|_| {});
             let _ = sender2.send("__DONE__".into());
             ctx2.request_repaint();
         });
@@ -628,6 +782,50 @@ impl App {
                                 }
                             }
                         });
+                    }
+                });
+                ui.menu_button("PDF 工具箱(P)", |ui| {
+                    let items: &[(&str, &'static str, &'static str)] = &[
+                        ("scan-clean", "扫描件清理（去底色/透印/裁纸/纠偏）", "background,showthrough,crop"),
+                        ("colored-handwriting", "去除彩色笔迹 / 彩色水印", "red,tol=45,protect-text"),
+                        ("page-ops", "页面整理（拆分/提取/旋转/裁剪/重排）", "extract:1-3"),
+                        ("compress", "PDF 压缩优化", "dpi=150,quality=75"),
+                        ("add-watermark", "添加文字 / 图片水印", "opacity=0.22,size=48,angle=30,tile"),
+                        ("add-page-number", "添加页码", "pos=bottom-center,size=12,start=1,format={n}/{total}"),
+                        ("add-header-footer", "添加页眉页脚", "header=纸序;footer=内部资料"),
+                        ("pdf-to-xlsx", "PDF 转 Excel (.xlsx)", ""),
+                    ];
+                    for (id, label, param) in items {
+                        if ui.button(*label).clicked() {
+                            action = Some(MenuAction::PdfTool(id, param));
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("合并队列中的多个 PDF").clicked() {
+                        action = Some(MenuAction::PdfTool("merge", ""));
+                        ui.close_menu();
+                    }
+                    if ui.button("交叉合并两个 PDF (A1,B1,A2,B2)").clicked() {
+                        action = Some(MenuAction::PdfTool("interleave", ""));
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("工作流(W)", |ui| {
+                    if ui.button("运行 / 管理工作流…").clicked() {
+                        action = Some(MenuAction::WorkflowWindow);
+                        ui.close_menu();
+                    }
+                    if ui.button("将当前任务保存为工作流…").clicked() {
+                        action = Some(MenuAction::SaveWorkflow);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    for w in crate::workflows::list() {
+                        if ui.button(format!("▶ {}", w.name)).clicked() {
+                            self.start_workflow(&w, ctx);
+                            ui.close_menu();
+                        }
                     }
                 });
                 ui.menu_button("工具(T)", |ui| {
@@ -701,7 +899,7 @@ impl App {
             egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 ui.heading("当前任务功能");
                 let kind = self.task_kind();
-                let info = kind.info(&self.opts.op);
+                let info = kind.info(&self.opts.op, &self.pdf_tool);
                 ui.label(egui::RichText::new(info.summary).small());
                 ui.separator();
                 ui.label(egui::RichText::new("适用文件").strong().small());
@@ -815,6 +1013,34 @@ impl App {
                                 }
                             });
                     }
+                    TaskKind::PdfTool => {
+                        let all_tools: Vec<String> = PDF_TOOL_CHOICES.iter().map(|s| s.to_string())
+                            .chain(["merge".to_string(), "interleave".to_string()]).collect();
+                        let cur = if self.pdf_tool.is_empty() { "scan-clean".to_string() } else { self.pdf_tool.clone() };
+                        egui::ComboBox::from_id_salt("pdf_tool")
+                            .selected_text(crate::pdf_tools::tool_label(&cur))
+                            .show_ui(ui, |ui| {
+                                for t in &all_tools {
+                                    if ui.selectable_label(cur == *t, crate::pdf_tools::tool_label(t)).clicked() {
+                                        self.pdf_tool = t.clone();
+                                        self.opts.pdf_tool = t.clone();
+                                        self.pdf_param = default_pdf_param(t).into();
+                                        self.opts.pdf_param = self.pdf_param.clone();
+                                    }
+                                }
+                            });
+                        ui.label("工具参数（页范围 / 选项，见左下说明）");
+                        if ui.text_edit_singleline(&mut self.pdf_param).changed() {
+                            self.opts.pdf_param = self.pdf_param.clone();
+                        }
+                        ui.label(egui::RichText::new(pdf_param_hint(&self.pdf_tool)).small().weak());
+                        if matches!(self.pdf_tool.as_str(), "add-watermark" | "add-header-footer") {
+                            Self::keywords_field(ui, &mut self.opts.keywords);
+                        }
+                        if matches!(self.pdf_tool.as_str(), "colored-handwriting" | "page-ops") {
+                            self.regions_field(ui);
+                        }
+                    }
                     TaskKind::Plain => {
                         ui.label(egui::RichText::new("当前任务无需单独参数，点击「开始处理」即可。").weak());
                     }
@@ -863,8 +1089,13 @@ impl App {
         if kind == TaskKind::Convert {
             ui.label(egui::RichText::new(format!("目标格式：.{} · 已存在时：{}", self.dest_fmt, s.convert_on_exists)).small());
         }
+        if kind == TaskKind::PdfTool {
+            ui.label(egui::RichText::new(format!("PDF 工具：{} · 参数：{}",
+                crate::pdf_tools::tool_label(&self.pdf_tool),
+                if self.pdf_param.trim().is_empty() { "-" } else { &self.pdf_param })).small());
+        }
         ui.label(egui::RichText::new("预计步骤：").strong().small());
-        for (i, st) in kind.info(&self.opts.op).steps.iter().enumerate() {
+        for (i, st) in kind.info(&self.opts.op, &self.pdf_tool).steps.iter().enumerate() {
             ui.label(egui::RichText::new(format!("  {}. {}", i + 1, st)).small().weak());
         }
         ui.separator();
@@ -984,6 +1215,88 @@ impl App {
                     self.update_status = format!("更新失败：{}", e);
                     self.log(format!("自动更新失败：{}", e));
                 }
+            }
+        }
+    }
+
+    fn render_workflow_window(&mut self, ctx: &egui::Context) {
+        if !self.workflow_open { return; }
+        let mut open = self.workflow_open;
+        let mut run_w: Option<crate::workflows::Workflow> = None;
+        let mut del_name: Option<String> = None;
+        let mut save_current: Option<String> = None;
+        let mut append_to: Option<usize> = None;
+        let wfs = crate::workflows::list();
+        egui::Window::new("我的工作流 · WatermarkSuite")
+            .open(&mut open)
+            .default_size((620.0, 440.0))
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(
+                    "工作流按步骤串行处理队列文件，前一步输出作为下一步输入；预设与自定义流程保存在 config/workflows.json。"
+                ).small().weak());
+                ui.separator();
+                ui.heading("已保存的工作流");
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for (i, w) in wfs.iter().enumerate() {
+                        let sel = self.workflow_selected == Some(i);
+                        if ui.selectable_label(sel, &w.name).clicked() {
+                            self.workflow_selected = Some(i);
+                            self.workflow_name = w.name.clone();
+                        }
+                        let steps: Vec<String> = w.steps.iter().map(crate::workflows::step_summary).collect();
+                        ui.label(egui::RichText::new(steps.join("  →  ")).small().weak());
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if let Some(i) = self.workflow_selected {
+                        if ui.button("▶ 运行选中工作流").clicked() { run_w = Some(wfs[i].clone()); }
+                        if ui.button("删除选中").clicked() { del_name = Some(wfs[i].name.clone()); }
+                        if ui.button("＋ 追加当前任务到选中").clicked() { append_to = Some(i); }
+                    }
+                });
+                ui.separator();
+                ui.label("名称（把当前任务配置保存为新工作流）：");
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(&mut self.workflow_name);
+                    if ui.button("保存当前任务").clicked() {
+                        save_current = Some(self.workflow_name.clone());
+                    }
+                });
+                ui.label(egui::RichText::new(&self.workflow_msg).small().weak());
+                ui.label(egui::RichText::new(format!("当前任务：{}",
+                    crate::workflows::step_summary(&self.opts))).small());
+            });
+        self.workflow_open = open;
+        if let Some(w) = run_w {
+            self.workflow_open = false;
+            ctx.request_repaint();
+            self.start_workflow(&w, ctx);
+        }
+        if let Some(name) = del_name {
+            match crate::workflows::delete(&name) {
+                Ok(()) => { self.workflow_selected = None; self.workflow_msg = format!("已删除工作流「{}」", name); }
+                Err(e) => self.workflow_msg = format!("删除失败：{}", e),
+            }
+        }
+        if let Some(i) = append_to {
+            let mut w = wfs[i].clone();
+            let mut step = self.opts.clone();
+            if step.op == "auto" { step.op = "pdf".into(); }
+            w.steps.push(step);
+            match crate::workflows::save(w) {
+                Ok(()) => self.workflow_msg = "已将当前任务追加到该工作流".into(),
+                Err(e) => self.workflow_msg = format!("保存失败：{}", e),
+            }
+        }
+        if let Some(name) = save_current {
+            let mut step = self.opts.clone();
+            if step.op == "auto" { step.op = "pdf".into(); }
+            let w = crate::workflows::Workflow { name, steps: vec![step] };
+            match crate::workflows::save(w) {
+                Ok(()) => self.workflow_msg = "已保存新工作流".into(),
+                Err(e) => self.workflow_msg = format!("保存失败：{}", e),
             }
         }
     }
@@ -1528,6 +1841,7 @@ impl eframe::App for App {
         self.render_config(ctx);
         self.render_center(ctx);
         self.render_settings_window(ctx);
+        self.render_workflow_window(ctx);
         self.render_update_window(ctx);
         if self.running || self.plugin_busy || self.update_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));

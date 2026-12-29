@@ -1,4 +1,4 @@
-WatermarkSuite · Rust 水印清理集成工作台 v1.2.8
+WatermarkSuite · Rust 水印清理集成工作台 v1.3.0
 ================================================
 
 直接双击 WatermarkSuite.exe 运行（已内嵌"文档去水印"主题 icon）。
@@ -7,7 +7,7 @@ WatermarkSuite · Rust 水印清理集成工作台 v1.2.8
 
 一、界面结构（菜单式，未采用多页签布局）
   文件(F) / 文档处理(D) / 图像处理(I) / 视频处理(V) / AI来源清理(A)
-  / 格式转换(C) / 工具(T) / 设置(S) / 帮助(H)
+  / 格式转换(C) / PDF 工具箱(P) / 工作流(W) / 工具(T) / 设置(S) / 帮助(H)
   主界面从左到右三栏：
     - 左栏：任务队列（含文件类型统计）+ 当前任务功能（适用格式、处理步骤、注意事项、
       相关设置/插件快捷入口）；
@@ -38,6 +38,26 @@ WatermarkSuite · Rust 水印清理集成工作台 v1.2.8
   Markdown / HTML 转换到 HTML / DOCX / PDF / JSON 时保留内嵌图片（HTML 内嵌 base64、
   DOCX 写入 word/media、PDF 写入图像 XObject、JSON 含 base64 数据），TXT / MD 保留图片引用；
   「格式转换(C)」菜单选择目标格式或执行转换后立即关闭菜单并切换配置面板。
+
+  4. PDF 工具箱（借鉴纸序 PDF 功能思路，纯 Rust 原生实现，不引入 Python 运行时）
+     - 扫描件清理：去底色、减淡背面透印、裁纸、纠偏（作用于内嵌扫描图像 XObject 与浅灰矢量层，保留文字层）。
+     - 去除彩色笔迹/彩色水印：red/blue/green/cyan/magenta/yellow/#RRGGBB + 容差 + 保护正文 + 归一化区域。
+     - 页面整理：split 拆分、extract 提取、delete 删除、rotate 旋转、crop 裁剪（保留文字层）、
+       resize 纸张缩放、reorder 重排、duplicate 复制、insert-blank 插入空白页；另有合并/交叉合并两个 PDF。
+     - PDF 压缩优化：压缩未压缩流、按 DPI 上限重采样并重编码图像（输出追加 _优化）。
+     - 添加文字/图片水印（中文由系统字体渲染，支持透明度/角度/平铺）、添加页码、添加页眉页脚。
+     - PDF 转 Excel (.xlsx)：按文本坐标聚类成行列，输出标准 OOXML 工作簿。
+     - 参数在动态配置面板填写，左下「当前任务功能」会随所选工具显示具体语法与注意事项。
+  5. 我的工作流：内置 3 条预设，可把当前任务保存/追加为步骤，串行执行多步任务链
+     （前一步输出作为下一步输入），预设与自定义保存在 config/workflows.json；
+     也可命令行执行：WatermarkSuite --workflow "工作流名" 文件...
+
+  同步上游 guillaumemeyer/watermarks-remover v0.7.0 修复：
+  - Layer A 保留文本开头 UTF-8 BOM，扩展 Default_Ignorable 与 66 个 noncharacters，保留合法 ZWNJ/ZWJ；
+  - Windows 写入原子替换并对瞬时文件占用（WinError 32）重试；
+  - DOCX 元数据清理保留 app.xml 的 <AppVersion>，避免 Office 提示 "unreadable content"；
+  - PDF 深度链真正接入 qpdf --linearize 结构重写与 Ghostscript pdfwrite 嵌入图像深清（工具缺失时自动跳过）；
+  - MP4/MOV/M4V/M4A/AVIF/HEIC 识别并剥离 C2PA/JUMBF uuid box，保留其余 box 与 truncated tails。
 
 三、视频 CPU / GPU
   设置 → 全局设置 → 视频与计算设备 → 视频计算设备：auto / cpu / cuda / directml / onnx-gpu

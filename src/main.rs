@@ -8,6 +8,7 @@ mod convert_engine;
 mod md_render;
 mod native;
 mod pdf_engine;
+mod pdf_tools;
 mod pipeline;
 mod plugins;
 mod settings;
@@ -15,6 +16,7 @@ mod ui;
 mod update;
 mod video_engine;
 mod word_engine;
+mod workflows;
 
 use common::{collect_files, make_logger, TaskOptions};
 use settings::Settings;
@@ -169,6 +171,23 @@ fn run_cli(args: &[String], settings: &Settings) {
         }
         return;
     }
+    if let Some(wf_name) = get("--workflow") {
+        let wf = match workflows::find(&wf_name) {
+            Some(w) => w,
+            None => {
+                log(format!("找不到工作流：{}（可用：{}）", wf_name,
+                    workflows::list().iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(" / ")));
+                return;
+            }
+        };
+        let files: Vec<PathBuf> = args.iter().skip(1)
+            .filter(|a| !a.starts_with('-') && !a.ends_with("workflows.json"))
+            .map(|s| PathBuf::from(s)).collect();
+        let list = collect_files(&files, settings.recursive, &settings.output_suffix, settings.skip_processed);
+        let results = workflows::run(&list, &wf, settings, &log, &|_| {});
+        if results.iter().any(|r| r.is_err()) { std::process::exit(1); }
+        return;
+    }
     if let Some(pos) = args.iter().position(|a| a == "--cli") {
         let files: Vec<PathBuf> = args.iter().skip(pos + 1)
             .take_while(|a| !a.starts_with('-'))
@@ -189,6 +208,8 @@ fn run_cli(args: &[String], settings: &Settings) {
             keywords: get("--keywords").unwrap_or_default(),
             dest_fmt,
             plugin_id: get("--plugin").unwrap_or_default(),
+            pdf_tool: get("--pdf-tool").unwrap_or_default(),
+            pdf_param: get("--pdf-param").unwrap_or_default(),
         };
         let list = collect_files(&files, settings.recursive, &settings.output_suffix, settings.skip_processed);
         let results = pipeline::run_batch(&list, &opts, settings, &log);
@@ -197,5 +218,5 @@ fn run_cli(args: &[String], settings: &Settings) {
         }
         return;
     }
-    log("用法：WatermarkSuite [--check] [--formats] [--plugins] [--scan-plugins [目录]] [--install 路径] [--download URL [--sha256 HEX]] [--cli 文件... --op ...]".to_string());
+    log("用法：WatermarkSuite [--check] [--formats] [--plugins] [--workflow 名称 文件...] [--cli 文件... --op ... --pdf-tool 工具 --pdf-param 参数]".to_string());
 }
